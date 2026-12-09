@@ -84,18 +84,17 @@ def ghlsf(x,xcenter,params,nowings=False):
     # Get the GH parameters at each x
     ghparams = np.zeros((params['Horder']+2,nxcenter))
 
-    # note that this is modified/corrected a bit from Bovy's routines based on comparison
-    # with LSF from IDL routines, noticeable when wings are non-negligible
+    # ghparams = [sigma, H0=1, H1, ..., H_Horder], the raw coefficients, exactly as
+    # IDL apgprofile.pro passes them to gausshermitebin.  gausshermitebin() already
+    # applies the Hermite-function normalization (1/sqrt(n!) per term and the overall
+    # 1/sqrt(2*pi)), so no extra normalization must be applied here.  The
+    # (1-W0) wing scaling goes into the height parameter (see below).
     for ii in range(params['Horder']+2):
         if ii == 1:
             ghparams[ii] = 1.
         else:
             poly = np.polynomial.Polynomial(params['GHcoefs'][ii-(ii > 1)])
             ghparams[ii] = poly(xcenter+params['Xoffset'])
-        # normalization
-        if ii > 0: 
-            ghparams[ii] /= np.sqrt(2.*np.pi*math.factorial(ii-1))
-            if not nowings: ghparams[ii] *= (1.-wingparams[0])
 
     # Calculate the GH part of the LSF
     # x is [Npix,Nlsf]
@@ -107,8 +106,13 @@ def ghlsf(x,xcenter,params,nowings=False):
     xlsf = xlsf.flatten()
     xcenter2 = xcenter2.flatten()
     # Add in height and center for gausshermitebin() and flatten to 2D
+    # Height = 1-W0 (as in IDL apgprofile.pro) so the GH core plus the wings
+    # integrate to unity
     ghparams1 = np.zeros((params['Horder']+4,nxcenter))
-    ghparams1[0,:] = 1.0
+    if nowings or params['nWpar']==0:
+        ghparams1[0,:] = 1.0
+    else:
+        ghparams1[0,:] = 1.0-wingparams[0]
     ghparams1[1,:] = xcenter
     ghparams1[2:,:] = ghparams
     ghparams2 = np.zeros((nlsf*npix,params['Horder']+4))
@@ -352,12 +356,12 @@ def gausshermitebin(x,par,binsize=1.0):
     integ[:,0] = np.sqrt(np.pi/2)*(special.erf(w2/sqr2) - special.erf(w1/sqr2))
     if nherm>1: integ[:,1] = -eexp2 + eexp1
     if nherm>2:
-        for i in range(2,nherm-1):
+        for i in range(2,nherm):
             integ[:,i] = ( -w2**(i-1)*eexp2 + w1**(i-1)*eexp1 ) + (i-1)*integ[:,i-2]
  
     #  Now multiply times the polynomial coefficients and sum
     GHfunc = np.zeros(nx,np.float64)
-    for i in range(0,nherm-1):
+    for i in range(0,nherm):
         GHfunc += hh[:,i]*integ[:,i]
     GHfunc *= par[:,0]/sqr2pi
     
