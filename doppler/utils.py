@@ -720,7 +720,7 @@ def specprep(spec):
     if np.sum(bdpix)>0:
         if spec.mask is None:
             spec.mask = np.zeros(spec.shape,bool)            
-            spec.mask[bdpix] = True
+        spec.mask[bdpix] = True
     
     # Check for orders that are entirely masked
     if spec.norder>1:
@@ -855,11 +855,7 @@ def maskdiscrepant(spec,model,nsig=10,verbose=False):
     if model is None or hasattr(model,'flux')==False:
         return spec
 
-    try:
-        spec2 = spec.copy()
-    except:
-        print('problem')
-        import pdb; pdb.set_trace()
+    spec2 = spec.copy()
     wave = spec2.wave.copy().reshape(spec2.npix,spec2.norder)   # make 2D
     flux = spec2.flux.copy().reshape(spec2.npix,spec2.norder)   # make 2D
     err = spec2.err.copy().reshape(spec2.npix,spec2.norder)     # make 2D

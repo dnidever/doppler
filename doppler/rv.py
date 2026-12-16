@@ -1033,6 +1033,67 @@ def spec_resid(pars,wave,flux,err,models,spec):
     return resid
 
 
+def fine_rv_grid(chisqfunc,v0,halfwidth=10.0,ngrid=41):
+    """
+    Refine an RV by evaluating chi-squared on a velocity grid around v0 and
+    fitting a parabola to the minimum.
+
+    Parameters
+    ----------
+    chisqfunc : function
+       Function of velocity (km/s) that returns the total (not reduced) chi-squared.
+    v0 : float
+       Central velocity of the grid (km/s).
+    halfwidth : float, optional
+       Half-width of the velocity grid (km/s).  Default is 10.
+    ngrid : int, optional
+       Number of grid points.  Default is 41.
+
+    Returns
+    -------
+    vbest : float
+       Velocity at the chi-squared minimum.
+    verr : float
+       Uncertainty from the curvature of chi-squared (delta chi^2 = 1).  NaN if
+       the curvature is not positive.
+    chisqbest : float
+       Chi-squared value at the minimum.
+    vel : numpy array
+       Velocity grid.
+    chisq : numpy array
+       Chi-squared values on the grid.
+
+    """
+    vel = np.linspace(v0-halfwidth,v0+halfwidth,ngrid)
+    chisq = np.array([chisqfunc(v) for v in vel],float)
+    if np.sum(np.isfinite(chisq))<3:
+        return v0,np.nan,np.nan,vel,chisq
+    ibest = np.nanargmin(chisq)
+    # Minimum at the edge, recenter the grid (up to 3 times)
+    niter = 0
+    while (ibest==0 or ibest==ngrid-1) and niter<3:
+        vel = np.linspace(vel[ibest]-halfwidth,vel[ibest]+halfwidth,ngrid)
+        chisq = np.array([chisqfunc(v) for v in vel],float)
+        ibest = np.nanargmin(chisq)
+        niter += 1
+    if ibest==0 or ibest==ngrid-1:
+        return vel[ibest],np.nan,chisq[ibest],vel,chisq
+    # Fit a parabola to the points around the minimum
+    lo = max(ibest-3,0)
+    hi = min(ibest+4,ngrid)
+    vv = vel[lo:hi]-vel[ibest]
+    cc = chisq[lo:hi]
+    gd = np.isfinite(cc)
+    coef = np.polyfit(vv[gd],cc[gd],2)
+    if coef[0]<=0:
+        return vel[ibest],np.nan,chisq[ibest],vel,chisq
+    dv = np.clip(-coef[1]/(2*coef[0]),vv[0],vv[-1])
+    vbest = vel[ibest]+dv
+    chisqbest = np.polyval(coef,dv)
+    verr = 1/np.sqrt(coef[0])  # delta chisq = 1
+    return vbest,verr,chisqbest,vel,chisq
+
+
 def printpars(pars,parerr=None,names=None,units=None):
     """
     Print out the parameters/labels with optionally uncertainties and units.
@@ -1784,9 +1845,12 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
                'ALPHA_H':beststr['alphafe']+beststr['feh'],'RV':beststr['vrel']}
     if estimates is not None:
         if verbose: print('Using input estimates: '+str(estimates))
-        for k in ['TEFF','LOGG','FE_H','ALPHA_FE','RV']:
+        for k in ['TEFF','LOGG','FE_H','ALPHA_H','RV']:
             if k in ukeys:
                 initpar[k] = uest[k]
+        # An ALPHA_FE estimate is converted to ALPHA_H
+        if 'ALPHA_FE' in ukeys and 'ALPHA_H' not in ukeys:
+            initpar['ALPHA_H'] = uest['ALPHA_FE']+initpar['FE_H']
 
                 # Run nonlinear least squares
     lsout0, lsmodel0 = fit_lsq_payne(specm,model,initpar=initpar,fitparams=fitparams,
@@ -1814,23 +1878,19 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         
     # Step 5: Run fine grid in RV, forward modeling
     #----------------------------------------------
-    maxv = 10.0
     rvind, = np.where(np.char.array(fitparams)=='RV')[0]
-    vel = dln.scale_vector(np.arange(31),lspars[rvind]-maxv,lspars[rvind]+maxv)
-    chisq = np.zeros(len(vel))
     tinput = dict(zip(fitparams,lsout['pars'][0].copy()))
     if nfixparams>0:  # add fixed parameters
         tinput.update(fixparams)
-    for i,v in enumerate(vel):
+    gdpix = (specm.err < 1e20)
+    ngdpix = np.sum(gdpix)
+    def rvchisq(v):
         tinput['RV'] = v
-        tlabels = model.mklabels(tinput)
-        m = model(tlabels)
-        chisq[i] = np.sqrt(np.sum(((specm.flux-m.flux)/specm.err)**2)/(specm.npix*specm.norder))
-    vel2 = dln.scale_vector(np.arange(300),lspars[rvind]-maxv,lspars[rvind]+maxv)
-    chisq2 = dln.interp(vel,chisq,vel2)
-    bestind = np.argmin(chisq2)
-    finerv = vel2[bestind]
-    finechisq = chisq2[bestind]
+        m = model(model.mklabels(tinput))
+        return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
+    halfwidth = np.clip(10*np.nan_to_num(lsperror[rvind],nan=1.0),10.0,30.0)
+    finerv,finerverr,finechisq,_,_ = fine_rv_grid(rvchisq,lspars[rvind],halfwidth=halfwidth)
+    finechisq = np.sqrt(finechisq/ngdpix)
     if verbose is True:
         print('Fine grid best RV = %5.2f km/s' % finerv)
         print('chisq = %5.2f' % finechisq)
@@ -1866,7 +1926,12 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         bc = specm.barycorr()
     else:
         bc = specm.bc
-    vhelio = vrel + bc
+    # Some spectra already have the barycentric correction applied
+    if getattr(spectrum,'nobc',False):
+        vhelio = vrel
+        if verbose is True: print('NOT applying Barycentric Correction')
+    else:
+        vhelio = vrel + bc
     if verbose is True:
         print('Final parameters:')
         printpars(fpars,fperror,names=fitparams)
@@ -2507,6 +2572,24 @@ def emcee_lnprob_cannon(theta, x, y, yerr, models, spec):
     return lp + emcee_lnlike_cannon(theta, x, y, yerr, models, spec)
 
 
+def default_xcorr_samples_cannon():
+    """
+    Default sparse (Teff, logg, [Fe/H]) sampling for the initial Cannon
+    cross-correlation.  Cool stars are sampled at two metallicities so that
+    metal-poor (weak-lined) stars are not matched to hot-star templates.
+    """
+    cool = [(3500.0,4.8), (4000.0,4.8), (5000.0,4.6), (6000.0,4.4), (7000.0,4.2),
+            (3500.0,0.5), (4300.0,1.0), (4700.0,2.0), (5200.0,3.0)]
+    hot = [(9000.0,4.0), (12000.0,4.0), (15000.0,4.0), (25000.0,4.0), (35000.0,4.0)]
+    rows = [(t,g,feh) for feh in [-0.5,-2.0] for t,g in cool]
+    rows += [(t,g,0.0) for t,g in hot]
+    dt = np.dtype([('teff',float),('logg',float),('feh',float)])
+    samples = np.zeros(len(rows),dtype=dt)
+    for i,r in enumerate(rows):
+        samples[i] = r
+    return samples
+
+
 def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000.0):
     """
     Fit spectrum using cross-correlation with models sampled in the parameter space.
@@ -2577,30 +2660,23 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
     maxlag = int(np.ceil(np.log10(1+maxvel/cspeed)/dwlog))
     maxlag = np.maximum(maxlag,50)
     if samples is None:
-        #teff = [3500.0, 4000.0, 5000.0, 6000.0, 7500.0, 9000.0, 15000.0, 25000.0, 40000.0,  3500.0, 4300.0, 4700.0, 5200.0]
-        #logg = [4.8, 4.8, 4.6, 4.4, 4.0, 4.0, 4.0, 4.0, 8.0,  0.5, 1.0, 2.0, 3.0]
-        # temporarily remove WD until that's fixed        
-        teff = [3500.0, 4000.0, 5000.0, 6000.0, 7500.0, 15000.0, 25000.0, 40000.0,  3500.0, 4300.0, 4700.0, 5200.0]
-        logg = [4.8, 4.8, 4.6, 4.4, 4.0, 4.0, 4.0, 4.0,  0.5, 1.0, 2.0, 3.0]        
-        feh = -0.5
-        dt = np.dtype([('teff',float),('logg',float),('feh',float)])
-        samples = np.zeros(len(teff),dtype=dt)
-        samples['teff'][:] = teff
-        samples['logg'][:] = logg
-        samples['feh'][:] = feh
+        samples = default_xcorr_samples_cannon()
     outdtype = np.dtype([('xshift',np.float32),('vrel',np.float32),('vrelerr',np.float32),('ccpeak',np.float32),('ccpfwhm',np.float32),
                          ('chisq',np.float32),('teff',np.float32),('logg',np.float32),('feh',np.float32)])
-    outstr = np.zeros(len(teff),dtype=outdtype)
+    outstr = np.zeros(len(samples),dtype=outdtype)
+    outstr['chisq'] = np.inf
     if verbose is True: print('TEFF    LOGG     FEH    VREL   CCPEAK    CHISQ')
     for i in range(len(samples)):
-        m = models([samples['teff'][i],samples['logg'][i],samples['feh'][i]],rv=0,wave=wavelog)
+        pars = [samples['teff'][i],samples['logg'][i],samples['feh'][i]]
+        m = models(pars,rv=0,wave=wavelog)
+        if m is None: continue   # outside the model ranges
         outstr1 = specxcorr(m.wave,m.flux,obs.flux,obs.err,maxlag)
         if verbose is True:
-            print('%7.2f  %5.2f  %5.2f  %5.2f  %5.2f  %5.2f' % (teff[i],logg[i],feh,outstr1['vrel'][0],outstr1['ccpeak'][0],outstr1['chisq'][0]))
+            print('%7.2f  %5.2f  %5.2f  %5.2f  %5.2f  %5.2f' % (pars[0],pars[1],pars[2],outstr1['vrel'][0],outstr1['ccpeak'][0],outstr1['chisq'][0]))
         for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: outstr[n][i] = outstr1[n]
-        outstr['teff'][i] = teff[i]
-        outstr['logg'][i] = logg[i]
-        outstr['feh'][i] = feh
+        outstr['teff'][i] = pars[0]
+        outstr['logg'][i] = pars[1]
+        outstr['feh'][i] = pars[2]
     # Get best fit
     bestind = np.argmin(outstr['chisq'])    
     beststr = outstr[bestind]
@@ -2613,7 +2689,7 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
     return beststr, bestmodel
 
 
-def fit_lsq_cannon(spec,models=None,initpar=None,verbose=False):
+def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -2626,6 +2702,9 @@ def fit_lsq_cannon(spec,models=None,initpar=None,verbose=False):
          models in the data/ directory and use those.
     initpar : numpy array, optional
          Initial estimate for [teff, logg, feh, RV], optional.
+    fehprior : list/tuple, optional
+         Gaussian prior on [Fe/H] as (mean, sigma).  Used for hot stars,
+         where [Fe/H] is poorly constrained and degenerate with the RV.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
 
@@ -2683,12 +2762,30 @@ def fit_lsq_cannon(spec,models=None,initpar=None,verbose=False):
         # The "models" and "spec" must already exist outside of this function
         m = models(teff=teff,logg=logg,feh=feh,rv=rv)
         if m is None:
-            return np.zeros(spec.flux.shape,float).flatten()+1e30
-        return m.flux.flatten()
+            flux = np.zeros(spec.flux.size,float)+1e30
+        else:
+            flux = m.flux.flatten()
+        # The [Fe/H] prior is added as one extra "data point"
+        if fehprior is not None:
+            flux = np.append(flux,feh)
+        return flux
+
+    # Data arrays
+    xdata = spec.wave.flatten()
+    ydata = spec.flux.flatten()
+    sigma = spec.err.flatten()
+    if fehprior is not None:
+        xdata = np.append(xdata,0.0)
+        ydata = np.append(ydata,fehprior[0])
+        sigma = np.append(sigma,fehprior[1])
+        initpar[2] = dln.limit(initpar[2],fehprior[0]-2*fehprior[1],fehprior[0]+2*fehprior[1])
     
     # Use curve_fit
-    lspars, lscov = curve_fit(spec_interp, spec.wave.flatten(), spec.flux.flatten(), sigma=spec.err.flatten(),
-                              p0=initpar, bounds=bounds)
+    # diff_step sets the finite-difference step (relative, with a floor of 1 in |x|).
+    # The scipy default (~1e-8) is below the precision of the model fluxes and
+    # gives noisy derivatives that make the fit stall.
+    lspars, lscov = curve_fit(spec_interp, xdata, ydata, sigma=sigma,
+                              p0=initpar, bounds=bounds, diff_step=1e-4)
     # If it hits a boundary then the solution won't change much compared to initpar
     # setting absolute_sigma=True gives crazy low lsperror values
     lsperror = np.sqrt(np.diag(lscov))
@@ -2820,7 +2917,7 @@ def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verb
 
 def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figfile=None,
                cornername=None,retpmodels=False,nthreads=None,notweak=False,tpoly=False,
-               tpolyorder=3):
+               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3)):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -2845,7 +2942,13 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
          The filename for a "corner" plot showing the posterior distributions from
          the MCMC run.
     retpmodels : bool, optional
-         Return the prepared moels.
+         Return the prepared models.
+    hotteff : float, optional
+         Stars with an initial Teff at or above this value are treated as hot
+           stars and get a Gaussian prior on [Fe/H].  Default is 8500 K.
+           Set to np.inf to turn this off.
+    hotfehprior : tuple, optional
+         The (mean, sigma) of the hot-star [Fe/H] prior.  Default is (0.0, 0.3).
     nthreads : int, optional
          The number of threads to use.  By default the number of threads is not limited.
     notweak : boolean, optional
@@ -2991,7 +3094,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     
     # Step 6: Improved Cannon stellar parameters
     #-------------------------------------------
-    restwave = specm.wave*(1-beststr['vrel']/cspeed)    
+    restwave = specm.wave*(1-beststr2['vrel'][0]/cspeed)    
     bestmodel = models.get_best_model([beststr2['teff'],beststr2['logg'],beststr2['feh']])
     bestmodelinterp = bestmodel.interp(restwave)
     labels2, cov2, meta2 = bestmodelinterp.test(specm)
@@ -3014,30 +3117,37 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     # Get initial estimates
     initpar = [beststr2['teff'],beststr2['logg'],beststr2['feh'],beststr2['vrel']]
     initpar = np.array(initpar).flatten()
-    lsout, lsmodel = fit_lsq_cannon(specm,models,initpar=initpar,verbose=verbose)
+    # Hot stars: few metal lines, so [Fe/H] is degenerate with the RV.
+    #  Use a Gaussian prior on [Fe/H] (young disk population).
+    fehprior = None
+    if initpar[0] >= hotteff:
+        fehprior = hotfehprior
+        if verbose: print('Hot star: using [Fe/H] prior of %.2f +/- %.2f' % tuple(fehprior))
+    lsout, lsmodel = fit_lsq_cannon(specm,models,initpar=initpar,fehprior=fehprior,verbose=verbose)
     lspars = lsout['pars'][0]
     lsperror = lsout['parerr'][0]    
     
     # Step 8: Run fine grid in RV, forward modeling
     #----------------------------------------------
-    maxv = np.maximum(beststr2['vrel'][0],20.0)
-    vel = dln.scale_vector(np.arange(30),lspars[3]-maxv,lspars[3]+maxv)
-    chisq = np.zeros(len(vel))
-    for i,v in enumerate(vel):
+    # Grid centered on the least-squares RV, width set by the RV uncertainty
+    # (previously by the RV value itself), and the minimum found with a
+    # parabola so the result is not quantized to the grid spacing.
+    gdpix = (specm.err < 1e20)
+    ngdpix = np.sum(gdpix)
+    def rvchisq(v):
         m = models(teff=lspars[0],logg=lspars[1],feh=lspars[2],rv=v)
-        chisq[i] = np.sqrt(np.sum(((specm.flux-m.flux)/specm.err)**2)/(specm.npix*specm.norder))
-    vel2 = dln.scale_vector(np.arange(300),lspars[3]-maxv,lspars[3]+maxv)
-    chisq2 = dln.interp(vel,chisq,vel2)
-    bestind = np.argmin(chisq2)
-    finerv = vel2[bestind]
-    finechisq = chisq2[bestind]
+        if m is None: return np.inf
+        return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
+    halfwidth = np.clip(10*np.nan_to_num(lsperror[3],nan=1.0),10.0,30.0)
+    finerv,finerverr,finechisq,_,_ = fine_rv_grid(rvchisq,lspars[3],halfwidth=halfwidth)
+    finechisq = np.sqrt(finechisq/ngdpix)
     if verbose is True:
-        print('Fine grid best RV = %5.2f km/s' % finerv)
+        print('Fine grid best RV = %5.2f +/- %5.2f km/s' % (finerv,finerverr))
         print('chisq = %5.2f' % finechisq)
     
     # Final parameters and uncertainties (so far)
-    fpars = lspars
-    fperror = lsperror
+    fpars = lspars.copy()
+    fperror = lsperror.copy()
     fpars[3] = finerv
     fchisq = finechisq
     fmodel = models(teff=lspars[0],logg=lspars[1],feh=lspars[2],rv=finerv)                            

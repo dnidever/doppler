@@ -213,51 +213,12 @@ class DopplerCannonModelSet(object):
         model = self.get_best_model(pars)
         if model is None: return None
 
-        # NOT PREPARED, prepare for this spectrum and use its wavelength array
+        # Prepare for this spectrum if needed; the prepared model returns
+        #  the LSF-convolved spectrum on the observed wavelength array
         if self.prepared is False:
-            pmodel = self.prepare(spec)
-        # Already PREPARED, just use the wavelength aray
-        else:
-            pmodel = self
-            
-        # Create the model spectrum
-        
-        # Loop over the orders
-        model_spec = np.zeros(spec.wave.shape,dtype=np.float32)
-        model_wave = np.zeros(spec.wave.shape,dtype=np.float64)
-        sigma = np.zeros(spec.wave.shape,dtype=np.float32)
-        for o in range(spec.norder):
-            if spec.ndim==1:
-                model1 = model
-                spwave1 = spec.wave
-                sigma1 = spec.lsf.sigma(xtype='Wave')
-            else:
-                model1 = model[o]
-                spwave1 = spec.wave[:,o]
-                sigma1 = spec.lsf.sigma(xtype='Wave',order=o)            
-            model_spec1 = model1(pars)
-            model_wave1 = model1.dispersion.copy()
-
-            # Apply doppler shift to wavelength
-            if rv!=0.0:
-                model_wave1 *= (1+rv/cspeed)
-    
-            # Interpolation
-            model_spec_interp = interp1d(model_wave1,model_spec1,kind='cubic',bounds_error=False,
-                                         fill_value=(np.nan,np.nan),assume_sorted=True)(spwave1)
-        
-            # Stuff in the information for this order
-            model_spec[:,o] = model_spec_interp
-            model_wave[:,o] = spwave1
-            sigma[:,o] = sigma1
-        
-        # Create Spec1D object
-        mspec = Spec1D(model_spec,err=model_spec*0.0,wave=model_wave,lsfsigma=sigma,instrument='Model')
-        for i in range(len(self.labels)):
-            setattr(mspec,self.labels[i],labels[i])
+            self.prepare(spec)
+        mspec = self(pars,rv=rv)
         mspec.rv = rv
-        #mspec.snr = np.inf
-        
         return mspec
 
     def derivative(self,pars=None,teff=None,logg=None,feh=None,rv=None):
@@ -399,6 +360,9 @@ class DopplerCannonModelSet(object):
              model.prepare(spec)
         """
         
+        # Already prepared, start from the original models
+        if self.prepared is True:
+            self.unprepare()
         # Loop through the models and prepare them
         self._original_model = self.copy()
         for i,m in enumerate(self):
@@ -445,7 +409,7 @@ class DopplerCannonModelSet(object):
         models = []
         for i,m in enumerate(self._data):
             models.append(m.flatten())
-        new = DopplerCannonModelSet(model)
+        new = DopplerCannonModelSet(models)
         return new
 
     def copy(self):
@@ -565,10 +529,10 @@ class DopplerCannonModel(object):
         # Use original input spectrum wavelength array
         elif wave is None and self.prepared:
             if hasattr(self,'_specwave')==False:
-                import pdb; pdb.set_trace()
+                raise ValueError('Prepared model is missing the spectrum wavelengths')
             npix = self._specwave.shape[0]
         # Initialize output arrays
-        oflux = np.zeros((npix,norders),np.float32)
+        oflux = np.zeros((npix,norders),np.float64)
         owave = np.zeros((npix,norders),np.float64)
         omask = np.zeros((npix,norders),bool)+True
         # Order loop
@@ -601,7 +565,7 @@ class DopplerCannonModel(object):
                 f0 = m(labels)
                 zfactor = 1 + rv/cspeed   # redshift factor
                 zwave = m.dispersion*zfactor  # redshift the wavelengths
-                f = np.zeros(len(owave1),np.float32)
+                f = np.zeros(len(owave1),np.float64)
                 gind,ngind = dln.where((owave1>=np.min(zwave)) & (owave1<=np.max(zwave)))  # wavelengths we can cover
                 if ngind>0:
                     f[gind] = dln.interp(zwave,f0,owave1[gind])
@@ -805,7 +769,7 @@ class DopplerCannonModel(object):
         
         # prepare the models
         # already prepared, unprepare, then prepare again
-        if self.prepare is True:
+        if self.prepared is True:
             self.unprepare()
             self.prepare(spec)
             return
@@ -1158,7 +1122,7 @@ def load_models():
         # No Cannon model files.  Download them
         print("No Cannon model files in "+datadir+". Downloading them.")
         utils.download_data()
-        #raise Exception("No Cannon model files in "+datadir)
+        files = glob(datadir+'cannongrid*.pkl')
     models = load_cannon_model(files)
     return DopplerCannonModelSet(models)
 

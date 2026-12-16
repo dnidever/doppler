@@ -934,9 +934,9 @@ class Spec1D(object):
             sflux = self.flux.reshape(self.npix,self.norder)            
             serr = self.err.reshape(self.npix,self.norder)
             # convert mask to integer 0 or 1
-            if hasattr(self,'mask'):
+            if getattr(self,'mask',None) is not None:
                 smask = np.zeros((self.npix,self.norder),int)                
-                smask_bool = self.err.reshape(self.npix,self.norder)            
+                smask_bool = self.mask.reshape(self.npix,self.norder)
                 smask[smask_bool==True] = 1
             else:
                 smask = np.zeros((self.npix,self.norder),int)
