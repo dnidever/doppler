@@ -356,8 +356,7 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
         if model._lsf is not None:
             lsf = model._lsf[o]
             if lsf.shape[0] != len(rmodelwave):
-                print('prepare_payne_model: saved LSF does not match')
-                import pdb; pdb.set_trace()
+                raise ValueError('prepare_payne_model: saved LSF does not match the model wavelengths')
         else:
             lsf = spec.lsf.anyarray(rmodelwave,xtype='Wave',order=o,original=False)
         lsf_list.append(lsf)
@@ -1607,15 +1606,13 @@ class PayneSpecFitter:
                     elif fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        print('THIS SHOULD NOT HAPPEN!')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('Cannot derive '+k+' from the fitted labels')
                 # Non-alpha element
                 elif self._label_elem[k] == True:
                     if fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        print('THIS SHOULD NOT HAPPEN!')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('Cannot derive '+k+' from the fitted labels')
                 # Other parameters
                 else:
                     ind, = np.where(fitnames==name)
@@ -1824,14 +1821,13 @@ class PayneSpecFitter:
             self._all_chisq.append(self.chisq(f1))
             
             if np.sum(~np.isfinite(f1))>0:
-                print('some nans/infs')
-                import pdb; pdb.set_trace()
+                warnings.warn('Non-finite model fluxes in the Jacobian calculation')
 
             jac[:,i] = (f1-f0)/step
             
         if np.sum(~np.isfinite(jac))>0:
-            print('some nans/infs')
-            import pdb; pdb.set_trace()
+            warnings.warn('Non-finite values in the Jacobian, setting them to zero')
+            jac[~np.isfinite(jac)] = 0.0
 
         self._jac_array = jac.copy()   # keep a copy
             
@@ -2103,15 +2099,13 @@ class PayneMultiSpecFitter:
                     elif fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        print('THIS SHOULD NOT HAPPEN!')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('Cannot derive '+k+' from the fitted labels')
                 # Non-alpha element
                 elif self._label_elem[k] == True:
                     if fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        print('THIS SHOULD NOT HAPPEN!')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('Cannot derive '+k+' from the fitted labels')
                 # Other parameters
                 else:
                     ind, = np.where(fitnames==name)
@@ -2348,14 +2342,13 @@ class PayneMultiSpecFitter:
             self._all_chisq.append(self.chisq(f1))
             
             if np.sum(~np.isfinite(f1))>0:
-                print('some nans/infs')
-                import pdb; pdb.set_trace()
+                warnings.warn('Non-finite model fluxes in the Jacobian calculation')
 
             jac[:,i] = (f1-f0)/step
             
         if np.sum(~np.isfinite(jac))>0:
-            print('some nans/infs')
-            import pdb; pdb.set_trace()
+            warnings.warn('Non-finite values in the Jacobian, setting them to zero')
+            jac[~np.isfinite(jac)] = 0.0
 
         self._jac_array = jac.copy()   # keep a copy
             
