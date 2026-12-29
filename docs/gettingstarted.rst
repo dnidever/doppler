@@ -13,10 +13,11 @@ stellar spectra and use it as a quick spectral emulator/interpolator. The Payne 
 represent the spectra.  The Payne model included in |Doppler| has 33 labels and was also trained on synthetic spectra.
 
 The RV and stellar parameter fitting are done iteratively.  First, the stellar parameter space is sparsely sampled and the synthetic spectra
-cross-correlated with the observed spectrum.  Then the best-fitting RV is used to shift the spectrum to it's rest wavelength scale and the
+cross-correlated with the observed spectrum.  Then the best-fitting RV is used to shift the spectrum to its rest wavelength scale and the
 Cannon is used to determine the best stellar parameters.  The RV is fit again with this new model and then Cannon is used to update the best
-stellar parameters.  At the end, MCMC (with "emcee") can be run to determine more accurate uncertainties in the output parameters.
-If procedure is similar but somewhat simplified if the The Payne is used.
+stellar parameters.  Next, all labels and the RV are fit together with non-linear least squares, and the RV is refined on a fine velocity grid
+with a parabola fit to the chi-squared minimum.  At the end, MCMC (with "emcee") can be run to determine more accurate uncertainties in the
+output parameters.  The procedure is similar but somewhat simplified if The Payne is used.
 
 Quickstart
 ==========
@@ -237,19 +238,55 @@ If you are using the ``doppler`` command-line tool, you can use the custom reade
 The name of the reader function has to be the same as the reader filename, e.g. myreader() and myreader.py
 
 
+.. _hotstars:
+
+Hot stars
+=========
+
+Hot-star spectra have few metal lines, so [Fe/H] is poorly constrained and in the hot Cannon model it is degenerate with the RV.  Without a
+constraint the least-squares fit sometimes drives [Fe/H] to -1.5 to -2.5 and the RV off by 10-20 km/s.  Therefore ``rv.fit_cannon()`` puts a
+Gaussian prior on [Fe/H] when the initial Teff (from the cross-correlation step) is at or above a threshold.  Two keywords control this:
+
+- ``hotteff`` (default 8500.0): Teff threshold in K.  Set it to ``np.inf`` to turn the prior off.
+- ``hotfehprior`` (default ``(0.0, 0.3)``): the (mean, sigma) of the [Fe/H] prior.
+
+.. code-block:: python
+
+    from doppler import rv
+    # default: prior of 0.0 +/- 0.3 for Teff >= 8500 K
+    out, model, specm = rv.fit_cannon(spec)
+    # metal-poor halo BHB stars, for example
+    out, model, specm = rv.fit_cannon(spec, hotfehprior=(-1.5, 0.5))
+    # no prior
+    import numpy as np
+    out, model, specm = rv.fit_cannon(spec, hotteff=np.inf)
+
+These keywords are only available in ``rv.fit_cannon()``, not yet in ``rv.fit()``, ``rv.jointfit()`` or the ``doppler`` command-line script,
+which always use the defaults (and the simultaneous multi-spectrum step of a joint fit does not apply the prior).  Hot-star [Fe/H] values derived with the prior are pulled toward the prior
+mean and should not be used for science.
+
 Modules and useful functions
 ============================
 
 There are 7 main modules:
 
 - rv: This module has RV-related functions:
-  - fit(): Fit a Cannon model to a spectrum
+
+  - fit(): Fit a Cannon (default) or Payne model to a spectrum.
+  - fit_cannon(), fit_payne(): The Cannon and Payne fitting functions called by fit().
+  - jointfit(): Fit multiple spectra of the same star together.
+  - fine_rv_grid(): Refine an RV on a velocity grid with a parabola fit to the chi-squared minimum.
   - ccorrelate(): cross-correlate two flux arrays.
   - normspec(): Normalize a spectrum.  Spec1D objects use this for their normalize() method.
+
 - cannon: This module has functions for working with Cannon models:
+
+  - models: The default DopplerCannonModelSet (cool and hot models).  Call it with labels, e.g.
+    ``cannon.models(teff=5000, logg=2.5, feh=-0.5, rv=10.0)``, to get a model spectrum.
   - model_spectrum(): Generate a stellar spectrum for specific stellar parameters and radial velocity from a Cannon model.
   - prepare_cannon_model(): Prepare a Cannon model (or list of them) for a specific spectrum.
-- payne: This jmodule has function working with Payne models:
+
+- payne: This module has functions for working with Payne models.
 - spec1d: Contains the Spec1D class and methods.
 - lsf: Contains the Lsf classes and methods.
 - utils: Various utlity functions.

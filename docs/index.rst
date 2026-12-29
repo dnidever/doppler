@@ -17,10 +17,16 @@ both machine-learning approaches to modeling stellar spectra.
 Doppler can determine the radial velocity (RV) and stellar parameters
 for a spectrum of any wavelength (3000-18000A) and resolution (R<20,000 at the blue end and 120,000 at the red end) with minimal setup.
 
-The current set of three Cannon models cover temperatures of 3,500K to 60,000K with 3-parameter (Teff, logg, [Fe/H]) and radial velocity.
-The current Payne model covers temperatures of 3,500K to 6,000K with 33 labels (Teff, logg, Vmicro, [C/H], [N/H], [O/H], [Na/H], [Mg/H], [Al/H],
-[Si/H], [P/H], [S/H], [K/H], [Ca/H], [Ti/H], [V/H], [Cr/H], [Mn/H], [Fe/H], [Co/H], [Ni/H], [Cu/H], [Ni/H], [Cu/H], [Ge/H], [Ce/H],
-[Nd/H], [Ba/H], [Eu/H], [La/H], [Y/H], [Sc/H], [Zr/H], [Pr/H], [Yb/H]) as well as radial velocity, rotational velocity and macrotubulence.
+|Doppler| includes two Cannon models, both cubic in the three labels (Teff, logg, [Fe/H]):
+
+- a cool-star model: Teff 3,500-8,000 K, logg 0-5, [Fe/H] -2.5 to +0.5
+- a hot-star model: Teff 8,000-40,000 K, logg 2.5-5, [Fe/H] -2.5 to +0.5
+
+The model whose label range contains the requested labels is used automatically, and the radial velocity is fit along with the labels.
+The Payne model is a neural network with 33 labels (Teff, logg, Vmicro, [C/H], [N/H], [O/H], [Na/H], [Mg/H], [Al/H],
+[Si/H], [P/H], [S/H], [K/H], [Ca/H], [Ti/H], [V/H], [Cr/H], [Mn/H], [Fe/H], [Co/H], [Ni/H], [Cu/H], [Ge/H], [Ce/H],
+[Nd/H], [Ba/H], [Eu/H], [La/H], [Y/H], [Sc/H], [Zr/H], [Pr/H], [Yb/H]); |Doppler| can also fit radial velocity, rotational velocity
+and macroturbulence with it.  All models cover 3000-18000A and were trained on synthetic spectra.
 
 |Doppler| also has the ability to simultaneously fit ("jointfit") multiple spectra of a star, with a single set of stellar parameters and elemental
 abundances and separate radial velocities for each spectrum.
@@ -31,6 +37,7 @@ abundances and separate radial velocities for each spectrum.
    install
    gettingstarted
    examples
+   testing
    modules
 	      
 
@@ -40,20 +47,24 @@ Description
 
 The default, multi-step approach using the Cannon is:
 
-1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H] parameter space.
-2. Get improved Cannon stellar parameters using initial RV.
+1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H] parameter space.  Cool stars are sampled at
+   [Fe/H]=-0.5 and -2.0 (so that metal-poor stars are not matched to hot-star templates), and hot stars at solar [Fe/H].
+2. Get improved Cannon stellar parameters using initial RV, tweak the continuum and mask discrepant pixels.
 3. Improved RV using better Cannon template.
 4. Improved Cannon stellar parameters.
-5. Full least-squares fitting of all stellar parameters and RV.
-6. Run fine-grid in RV using template from previous step
+5. Full least-squares fitting of all stellar parameters and RV (``scipy.optimize.curve_fit`` with ``diff_step=1e-4``).
+   For hot stars (initial Teff >= 8500 K) a Gaussian prior of 0.0 +/- 0.3 is put on [Fe/H]; see :ref:`hotstars`.
+6. Fine grid in RV around the least-squares RV, holding the labels fixed.  The grid half-width is set by the RV uncertainty
+   (10-30 km/s) and the minimum is found with a parabola fit (``rv.fine_rv_grid``), so the RV is not quantized to the grid spacing.
 7. Run MCMC (if requested).
 
 The approach with the Payne is:
 
 1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H]/[alpha/Fe] parameter space.
 2. Least-squares fitting of all desired Payne labels and RV, using best-fit of previous step as initial guess.
-3. Run fine-grid in RV using best-fit template from previous step.
-4. Run MCMC (if requested).
+3. Tweak the continuum, mask discrepant pixels, and redo the least-squares fit.
+4. Fine grid in RV with a parabola fit to the minimum (same as for the Cannon).
+5. Run MCMC (if requested).
 
 When jointfit is used,
 
@@ -81,7 +92,7 @@ Here are the various input arguments for command-line script ``doppler``::
 
   usage: doppler [-h] [--outfile OUTFILE] [--payne] [--fitpars FITPARS]
                  [--fixpars FIXPARS] [--figfile FIGFILE] [-d OUTDIR] [-l] [-j]
-                 [--snrcut SNRCUT] [-p] [-c] [-m] [-r READER] [-v]
+                 [--snrcut SNRCUT] [-p] [-c] [-m] [-r READER] [-v] [-t]
                  [-nth NTHREADS] [--notweak] [--tpoly] [--tpolyorder TPOLYORDER]
                  files [files ...]
 
@@ -108,6 +119,7 @@ Here are the various input arguments for command-line script ``doppler``::
     -r READER, --reader READER
                           The spectral reader to use
     -v, --verbose         Verbose output
+    -t, --timestamp       Add timestamp to Verbose output
     -nth NTHREADS, --nthreads NTHREADS
                           Number of threads to use
     --notweak             Do not tweak the continuum using the model
