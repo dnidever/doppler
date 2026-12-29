@@ -15,7 +15,7 @@ import numpy as np
 import warnings
 import gdown
 from scipy import sparse
-from scipy.interpolate import interp1d
+from scipy.interpolate import interp1d, CubicSpline
 from dlnpyutils import utils as dln
 import matplotlib.pyplot as plt
 try:
@@ -211,23 +211,113 @@ def convolve_sparse(spec,lsf):
     """
 
     npix,nlsf = lsf.shape
-    lsf2 = sparsify(lsf)
-    spec2 = np.reshape(spec,(1,npix))
-    spec2 = sparse.csr_matrix(spec2) 
-    out = lsf2.dot(spec2.T).T.toarray()
-    out = np.reshape(out,len(spec))
+    # The sparse matrix and the renormalized edge kernels only depend on the
+    # LSF, so they are cached (rebuilding them dominated the run time).
+    csr,lokern,hikern = _sparse_lsf(lsf)
+    out = csr.dot(np.asarray(spec,np.float64).ravel())
     # The ends are messed up b/c not normalized
-    hlf = nlsf//2
-    for i in range(hlf+1):
-        lsf1 = lsf[i,hlf-i:]
-        lsf1 /= np.sum(lsf1)
-        out[i] = np.sum(spec[0:len(lsf1)]*lsf1)
-    for i in range(hlf+1):
+    for i,k in enumerate(lokern):
+        out[i] = np.sum(spec[0:len(k)]*k)
+    for i,k in enumerate(hikern):
         ii = npix-i-1
-        lsf1 = lsf[ii,:hlf+1+i]
-        lsf1 /= np.sum(lsf1)
-        out[ii] = np.sum(spec[npix-len(lsf1):]*lsf1)
+        out[ii] = np.sum(spec[npix-len(k):]*k)
     return out
+
+
+# Cache of sparse LSF matrices, keyed on the LSF array object.  The array is
+#  kept in the cache so its id() cannot be reused by a different array.
+_SPARSE_LSF_CACHE = {}
+#  It is kept small because each entry can take tens of MB.
+_SPARSE_LSF_CACHE_MAX = 16
+
+def _sparse_lsf(lsf):
+    """
+    Sparse matrix and renormalized edge kernels for a 2D LSF array.
+
+    The result is cached, because the fitting code convolves many model
+    spectra with the same LSF.
+
+    Parameters
+    ----------
+    lsf : 2D array
+        The Line Spread Function (LSF) with shape [Npix,Nlsf].
+
+    Returns
+    -------
+    csr : scipy.sparse CSR matrix
+        The [Npix,Npix] convolution matrix.
+    lokern : list
+        Kernels for the first Nlsf//2+1 pixels, truncated at the edge of the
+        spectrum and renormalized to unit sum.
+    hikern : list
+        The same for the last Nlsf//2+1 pixels, starting from the last pixel.
+
+    Notes
+    -----
+    The cache is keyed on the array object, not its values, so an LSF array
+    must not be modified in place after it has been used here.
+
+    Example
+    -------
+    .. code-block:: python
+
+         csr,lokern,hikern = _sparse_lsf(lsf)
+
+    """
+    key = id(lsf)
+    ent = _SPARSE_LSF_CACHE.get(key)
+    if ent is not None and ent[0] is lsf and ent[1]==lsf.shape:
+        return ent[2]
+    npix,nlsf = lsf.shape
+    csr = sparsify(lsf).tocsr()
+    hlf = nlsf//2
+    lokern = []
+    for i in range(hlf+1):
+        k = np.array(lsf[i,hlf-i:],np.float64)
+        lokern.append(k/np.sum(k))
+    hikern = []
+    for i in range(hlf+1):
+        k = np.array(lsf[npix-i-1,:hlf+1+i],np.float64)
+        hikern.append(k/np.sum(k))
+    if len(_SPARSE_LSF_CACHE) >= _SPARSE_LSF_CACHE_MAX:
+        _SPARSE_LSF_CACHE.pop(next(iter(_SPARSE_LSF_CACHE)))
+    _SPARSE_LSF_CACHE[key] = (lsf,lsf.shape,(csr,lokern,hikern))
+    return csr,lokern,hikern
+
+def cubic_interp(x,y,xout):
+    """
+    Cubic spline interpolation, with NaN outside of the input range.
+
+    This gives the same (not-a-knot) spline as scipy's interp1d with
+    kind='cubic', but is about three times faster.
+
+    Parameters
+    ----------
+    x : numpy array
+        Input 1D coordinates.  Must be strictly increasing.
+    y : numpy array
+        Input 1D values at `x`.
+    xout : numpy array
+        Coordinates at which to interpolate.
+
+    Returns
+    -------
+    yout : numpy array
+        The interpolated values.  They are NaN where `xout` is outside of the
+        range of `x`, and all NaN if any `y` value is not finite (the same
+        as interp1d).
+
+    Example
+    -------
+    .. code-block:: python
+
+         flux = cubic_interp(modelwave,modelflux,wave)
+
+    """
+    # CubicSpline raises an exception for non-finite values
+    if not np.all(np.isfinite(y)):
+        return np.full(np.shape(xout),np.nan)
+    return CubicSpline(x,y,bc_type='not-a-knot',extrapolate=False)(xout)
 
 def gausskernel(wave,vgauss):
     """

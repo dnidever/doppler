@@ -18,6 +18,7 @@ import pytest
 
 import doppler
 from doppler import rv, utils
+from doppler.spec1d import Spec1D
 
 from conftest import make_injected
 
@@ -46,6 +47,19 @@ INJECTIONS = [
 
 
 def run_fit(spec):
+    """
+    Fit a spectrum with the Cannon models, without warnings.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+        Spectrum to fit.
+
+    Returns
+    -------
+    out : numpy structured array element
+        The row of best-fit values from fit_cannon().
+    """
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         out, model, specm = rv.fit_cannon(spec)
@@ -54,6 +68,24 @@ def run_fit(spec):
 
 @pytest.mark.parametrize('teff,logg,feh,vrel,snr,seed', INJECTIONS)
 def test_injected_rv_and_labels(apvisit, prepared_models, teff, logg, feh, vrel, snr, seed):
+    """
+    The RV and labels of an injected spectrum must be recovered.
+
+    Parameters
+    ----------
+    apvisit : Spec1D object
+        Spectrum that supplies the wavelengths and LSF (fixture).
+    prepared_models : DopplerCannonModelSet object
+        Cannon models prepared for `apvisit` (fixture).
+    teff, logg, feh : float
+        Injected Teff (K), logg (dex) and [Fe/H] (dex).
+    vrel : float
+        Injected radial velocity (km/s).
+    snr : float
+        Signal-to-noise ratio per pixel.
+    seed : int
+        Seed of the random number generator.
+    """
     spec = make_injected(apvisit, prepared_models, teff, logg, feh, vrel, snr, seed)
     o = run_fit(spec)
     drv = o['vrel']-vrel
@@ -110,3 +142,28 @@ def test_real_apvisit_cannon_payne_agree():
         except (FileNotFoundError, OSError) as e:
             pytest.skip('Payne model files not available: '+str(e))
     assert abs(cout['vhelio'][0]-pout['vhelio'][0]) < 0.3
+
+
+def test_payne_model_reused_for_second_spectrum(apvisit):
+    """A Payne model prepared for one spectrum must work for a different one."""
+    from doppler import payne
+    try:
+        model = payne.load_models()
+    except (FileNotFoundError, OSError) as e:
+        pytest.skip('Payne model files not available: '+str(e))
+    labels = {'TEFF': 4800.0, 'LOGG': 2.5, 'FE_H': 0.0, 'RV': 0.0}
+    # Second spectrum with different wavelengths, so the LSF array differs
+    npix = 3000
+    wave = np.linspace(15200.0, 15700.0, npix)
+    other = Spec1D(np.ones(npix), err=np.ones(npix)*0.01, wave=wave,
+                   mask=np.zeros(npix, bool), lsfsigma=wave/22500.0/2.35482,
+                   lsftype='Gaussian', lsfxtype='Wave')
+    fresh = payne.load_models()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        model.prepare(apvisit)
+        model.prepare(other)
+        fresh.prepare(other)
+        reused = model(model.mklabels(labels)).flux
+        expected = fresh(fresh.mklabels(labels)).flux
+    np.testing.assert_allclose(reused, expected)

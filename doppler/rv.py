@@ -269,6 +269,45 @@ def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=Tr
     if verbose is True: print('Figure saved to '+figfile)
     matplotlib.use(backend)  # back to the original backend
 
+def _lagsum(a, b, lag):
+    """
+    Sum the products of two arrays at a set of pixel lags.
+
+    For each lag this returns sum_j a[j]*b[j+lag] over the overlapping
+    pixels.  All lags are computed at once with an FFT.
+
+    Parameters
+    ----------
+    a : numpy array
+        First 1D array.  Must be finite.
+    b : numpy array
+        Second 1D array, with the same length as `a`.  Must be finite.
+    lag : numpy array
+        Integer lags in pixels, between -(len(a)-1) and len(a)-1.
+
+    Returns
+    -------
+    out : numpy array
+        The lagged product sum for each element of `lag`.
+
+    Notes
+    -----
+    This replaces an explicit loop over lags in ccorrelate().  The results
+    agree with the direct sums to floating-point (FFT round-off) precision.
+
+    Example
+    -------
+    .. code-block:: python
+
+         cross = _lagsum(x,y,np.arange(-100,101))
+
+    """
+    from scipy.signal import correlate
+    n = len(a)
+    full = correlate(b, a, mode='full', method='fft')   # index m <-> lag m-(n-1)
+    return full[np.asarray(lag,int)+n-1]
+
+
 def ccorrelate(x, y, lag, yerr=None, covariance=False, double=None, nomean=False):
     """This function computes the cross correlation of two samples.
 
@@ -437,19 +476,11 @@ def ccorrelate(x, y, lag, yerr=None, covariance=False, double=None, nomean=False
             fy1[lo:hi] = fy[:,i]        
         nx1 = len(xd1)
             
-        # Loop over lag points
-        for k in range(nlag):
-            # Note the reversal of the variables for negative lags.
-            if lag[k]>0:
-                cross[k] = np.sum(xd1[0:nx1-lag[k]] * yd1[lag[k]:])
-                num[k] = np.sum(fx1[0:nx1-lag[k]] * fy1[lag[k]:]) 
-                if yerr is not None:
-                    cross_error[k] = np.sum( (xd1[0:nx1-lag[k]] * yderr1[lag[k]:])**2 )
-            else:
-                cross[k] =  np.sum(yd1[0:nx1+lag[k]] * xd1[-lag[k]:])
-                num[k] = np.sum(fy1[0:nx1+lag[k]] * fx1[-lag[k]:])
-                if yerr is not None:
-                    cross_error[k] = np.sum( (yderr1[0:nx1+lag[k]] * xd1[-lag[k]:])**2 )
+        # All lags at once with FFTs (same sums as the explicit lag loop)
+        cross = _lagsum(xd1,yd1,lag)
+        num = np.round(_lagsum(fx1.astype(float),fy1.astype(float),lag)).astype(int)
+        if yerr is not None:
+            cross_error = _lagsum(xd1**2,yderr1**2,lag)
 
         rmsx = np.sqrt(np.sum((xd*fx)**2))
         if rmsx==0.0: rmsx=1.0
@@ -489,19 +520,11 @@ def ccorrelate(x, y, lag, yerr=None, covariance=False, double=None, nomean=False
     
         # Loop over orders
         for i in range(norder):
-            # Loop over lag points
-            for k in range(nlag):
-                # Note the reversal of the variables for negative lags.
-                if lag[k]>0:
-                    cross[k,i] = np.sum(xd[0:nx-lag[k],i] * yd[lag[k]:,i])
-                    num[k,i] = np.sum(fx[0:nx-lag[k],i] * fy[lag[k]:,i]) 
-                    if yerr is not None:
-                        cross_error[k,i] = np.sum( (xd[0:nx-lag[k],i] * yderr[lag[k]:,i])**2 )
-                else:
-                    cross[k,i] =  np.sum(yd[0:nx+lag[k],i] * xd[-lag[k]:,i])
-                    num[k,i] = np.sum(fy[0:nx+lag[k],i] * fx[-lag[k]:,i])
-                    if yerr is not None:
-                        cross_error[k,i] = np.sum( (yderr[0:nx+lag[k],i] * xd[-lag[k]:,i])**2 )
+            # All lags at once with FFTs (same sums as the explicit lag loop)
+            cross[:,i] = _lagsum(xd[:,i],yd[:,i],lag)
+            num[:,i] = np.round(_lagsum(fx[:,i].astype(float),fy[:,i].astype(float),lag)).astype(int)
+            if yerr is not None:
+                cross_error[:,i] = _lagsum(xd[:,i]**2,yderr[:,i]**2,lag)
                     
             if (npix>2):
                 rmsx[i] = np.sum(xd[fx[:,i],i]**2)
@@ -1885,6 +1908,19 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     gdpix = (specm.err < 1e20)
     ngdpix = np.sum(gdpix)
     def rvchisq(v):
+        """
+        Total chi-squared of the best-fit Payne model at a given velocity.
+
+        Parameters
+        ----------
+        v : float
+            Radial velocity (km/s).
+
+        Returns
+        -------
+        chisq : float
+            Total chi-squared over the good pixels.
+        """
         tinput['RV'] = v
         m = model(model.mklabels(tinput))
         return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
@@ -2574,9 +2610,23 @@ def emcee_lnprob_cannon(theta, x, y, yerr, models, spec):
 
 def default_xcorr_samples_cannon():
     """
-    Default sparse (Teff, logg, [Fe/H]) sampling for the initial Cannon
-    cross-correlation.  Cool stars are sampled at two metallicities so that
-    metal-poor (weak-lined) stars are not matched to hot-star templates.
+    Default sparse label sampling for the initial Cannon cross-correlation.
+
+    Cool stars are sampled at two metallicities so that metal-poor
+    (weak-lined) stars are not matched to hot-star templates.
+
+    Returns
+    -------
+    samples : numpy structured array
+        Label values with columns "teff" (K), "logg" (dex) and "feh" (dex),
+        one row per template.
+
+    Example
+    -------
+    .. code-block:: python
+
+         samples = default_xcorr_samples_cannon()
+
     """
     cool = [(3500.0,4.8), (4000.0,4.8), (5000.0,4.6), (6000.0,4.4), (7000.0,4.2),
             (3500.0,0.5), (4300.0,1.0), (4700.0,2.0), (5200.0,3.0)]
@@ -2758,8 +2808,30 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
     
     # function to use with curve_fit
     def spec_interp(x,teff,logg,feh,rv):
-        """ This returns the interpolated model for a given spectrum."""
-        # The "models" and "spec" must already exist outside of this function
+        """
+        Interpolated model fluxes for the spectrum, in the form curve_fit needs.
+
+        The "models", "spec" and "fehprior" variables come from the enclosing
+        function.
+
+        Parameters
+        ----------
+        x : numpy array
+            Wavelengths.  Not used, but required by curve_fit.
+        teff : float
+            Effective temperature (K).
+        logg : float
+            Surface gravity (dex).
+        feh : float
+            Metallicity, [Fe/H] (dex).
+        rv : float
+            Radial velocity (km/s).
+
+        Returns
+        -------
+        flux : numpy array
+            Flattened model fluxes, with [Fe/H] appended if there is a prior.
+        """
         m = models(teff=teff,logg=logg,feh=feh,rv=rv)
         if m is None:
             flux = np.zeros(spec.flux.size,float)+1e30
@@ -3135,6 +3207,20 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     gdpix = (specm.err < 1e20)
     ngdpix = np.sum(gdpix)
     def rvchisq(v):
+        """
+        Total chi-squared of the best-fit Cannon model at a given velocity.
+
+        Parameters
+        ----------
+        v : float
+            Radial velocity (km/s).
+
+        Returns
+        -------
+        chisq : float
+            Total chi-squared over the good pixels, or infinity if no model
+            covers the labels.
+        """
         m = models(teff=lspars[0],logg=lspars[1],feh=lspars[2],rv=v)
         if m is None: return np.inf
         return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
