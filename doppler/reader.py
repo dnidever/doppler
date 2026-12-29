@@ -458,7 +458,14 @@ def apstar(filename):
     # flux, err, sky, skyerr are in units of 1e-17
     flux = hdulist[1].data[0] * 1e-17
     lsfcoef = hdulist[8].data
-    spec = Spec1D(flux,wave=wave,lsfpars=lsfcoef,lsftype='Gauss-Hermite',lsfxtype='Pixels')
+    if lsfcoef is not None and np.size(lsfcoef)>3:
+        spec = Spec1D(flux,wave=wave,lsfpars=lsfcoef,lsftype='Gauss-Hermite',lsfxtype='Pixels')
+    else:
+        # DR17 and later apStar files do not store the LSF coefficients.
+        #  Use a Gaussian LSF with the mean APOGEE resolution.
+        resolution = 22500.0
+        lsfsigma = wave/resolution/2.35482
+        spec = Spec1D(flux,wave=wave,lsfsigma=lsfsigma,lsftype='Gaussian',lsfxtype='Wave')
     spec.reader = 'apstar'
     spec.filename = filename
     spec.sptype = "apStar"
