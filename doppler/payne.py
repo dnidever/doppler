@@ -219,6 +219,12 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
     lsfwave_list : list
         List of output 2D LSF wavelength array, one element per spectral order.  Only if lsfout=True.
 
+    Notes
+    -----
+    If lsfout=True, the rebinning factors of the orders are also saved in
+    model._nbin.  They are reused, together with model._lsf, in later calls
+    for the same spectrum.
+
     Example
     -------
 
@@ -285,6 +291,7 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
         outmodel.mask = np.ones(wave.shape,bool)        
     lsf_list = []
     lsfwave_list = []
+    nbin_list = []
     for o,sp in enumerate(spec):
         w = sp.wave
         m = sp.mask
@@ -322,27 +329,34 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
             tmodelwave = modelspec.wave
             
         # Rebin
-        #  get LSF FWHM (A) for a handful of positions across the spectrum
-        xp = np.arange(npix//20)*20
-        fwhm = spec.lsf.fwhm(w[xp],xtype='Wave',order=o)
-        # FWHM is in units of lsf.xtype, convert to wavelength/angstroms, if necessary
-        if spec.lsf.xtype.lower().find('pix')>-1:
-            dw1 = dln.interp(w,dw,w[xp],assume_sorted=False)
-            fwhm *= dw1
-        #  convert FWHM (A) in number of model pixels at those positions
-        dwmod = dln.slope(tmodelwave)
-        dwmod = np.hstack((dwmod,dwmod[-1]))
-        xpmod = interp1d(tmodelwave,np.arange(len(tmodelwave)),kind='cubic',bounds_error=False,
-                         fill_value=(np.nan,np.nan),assume_sorted=False)(w[xp])
-        xpmod = np.round(xpmod).astype(int)
-        fwhmpix = fwhm/dwmod[xpmod]
-        # need at least ~4 pixels per LSF FWHM across the spectrum
-        #  using 3 affects the final profile shape
-        nbin = np.round(np.min(fwhmpix)//4).astype(int)
-        if np.min(fwhmpix) < 3.7:
-            warnings.warn('Model has lower resolution than the observed spectrum. Only '+str(np.min(fwhmpix))+' model pixels per resolution element') 
-        if np.min(fwhmpix) < 2.8:
-            raise Exception('Model has lower resolution than the observed spectrum. Only '+str(np.min(fwhmpix))+' model pixels per resolution element')
+        # The rebinning factor only depends on the spectrum and model wavelengths,
+        #  so it is cached with the LSF when the model is prepared
+        cached_nbin = getattr(model,'_nbin',None)
+        if model._lsf is not None and cached_nbin is not None and o < len(cached_nbin):
+            nbin = cached_nbin[o]
+        else:
+            #  get LSF FWHM (A) for a handful of positions across the spectrum
+            xp = np.arange(npix//20)*20
+            fwhm = spec.lsf.fwhm(w[xp],xtype='Wave',order=o)
+            # FWHM is in units of lsf.xtype, convert to wavelength/angstroms, if necessary
+            if spec.lsf.xtype.lower().find('pix')>-1:
+                dw1 = dln.interp(w,dw,w[xp],assume_sorted=False)
+                fwhm *= dw1
+            #  convert FWHM (A) in number of model pixels at those positions
+            dwmod = dln.slope(tmodelwave)
+            dwmod = np.hstack((dwmod,dwmod[-1]))
+            xpmod = interp1d(tmodelwave,np.arange(len(tmodelwave)),kind='cubic',bounds_error=False,
+                             fill_value=(np.nan,np.nan),assume_sorted=False)(w[xp])
+            xpmod = np.round(xpmod).astype(int)
+            fwhmpix = fwhm/dwmod[xpmod]
+            # need at least ~4 pixels per LSF FWHM across the spectrum
+            #  using 3 affects the final profile shape
+            nbin = np.round(np.min(fwhmpix)//4).astype(int)
+            if np.min(fwhmpix) < 3.7:
+                warnings.warn('Model has lower resolution than the observed spectrum. Only '+str(np.min(fwhmpix))+' model pixels per resolution element') 
+            if np.min(fwhmpix) < 2.8:
+                raise Exception('Model has lower resolution than the observed spectrum. Only '+str(np.min(fwhmpix))+' model pixels per resolution element')
+        nbin_list.append(nbin)
 
         if nbin>1:
             npix2 = np.round(len(tmodelflux) // nbin).astype(int)
@@ -372,11 +386,9 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
         
         # Interpolate
         if wave is None:
-            omodelflux = interp1d(rmodelwave,cmodelflux,kind='cubic',bounds_error=False,
-                                  fill_value=(np.nan,np.nan),assume_sorted=True)(w)
+            omodelflux = utils.cubic_interp(rmodelwave,cmodelflux,w)
         else:
-            omodelflux = interp1d(rmodelwave,cmodelflux,kind='cubic',bounds_error=False,
-                                  fill_value=(np.nan,np.nan),assume_sorted=True)(wave[:,o])
+            omodelflux = utils.cubic_interp(rmodelwave,cmodelflux,wave[:,o])
 
         # Stuff in the final flux array
         if wave is None:
@@ -402,6 +414,7 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
         outmodel.mask = outmodel.mask.flatten()        
         
     if lsfout is True:
+        model._nbin = nbin_list
         return outmodel,lsf_list,lsfwave_list
     else:
         return outmodel
@@ -679,9 +692,10 @@ class PayneModel(object):
         # assuming your NN has two hidden layers.
         w_array_0, w_array_1, w_array_2, b_array_0, b_array_1, b_array_2, x_min, x_max = self._coeffs
         scaled_labels = (labels-x_min)/(x_max-x_min) - 0.5
-        inside = np.einsum('ij,j->i', w_array_0, scaled_labels) + b_array_0
-        outside = np.einsum('ij,j->i', w_array_1, leaky_relu(inside)) + b_array_1
-        spectrum = np.einsum('ij,j->i', w_array_2, leaky_relu(outside)) + b_array_2
+        # Matrix-vector products (BLAS); much faster than einsum
+        inside = w_array_0.dot(scaled_labels) + b_array_0
+        outside = w_array_1.dot(leaky_relu(inside)) + b_array_1
+        spectrum = w_array_2.dot(leaky_relu(outside)) + b_array_2
         wavelength = self._dispersion.copy()
         
         # Trim
@@ -712,8 +726,7 @@ class PayneModel(object):
                 outwave = wave.copy()
                 
             # Do the interpolation
-            spectrum = interp1d(inwave,inspectrum,kind='cubic',bounds_error=False,
-                                fill_value=(np.nan,np.nan),assume_sorted=True)(outwave)
+            spectrum = utils.cubic_interp(inwave,inspectrum,outwave)
             wavelength = outwave
 
         # Return as spectrum object with wavelengths
@@ -1010,8 +1023,7 @@ class PayneModelSet(object):
                 outwave = wave.copy()
                 
             # Do the interpolation
-            spectrum = interp1d(inwave,inspectrum,kind='cubic',bounds_error=False,
-                                fill_value=(np.nan,np.nan),assume_sorted=True)(outwave)
+            spectrum = utils.cubic_interp(inwave,inspectrum,outwave)
             wavelength = outwave
 
         # Change single order 2D arrays to 1D
@@ -1137,6 +1149,7 @@ class DopplerPayneModel(object):
         self._original_wavevac = self._data._wavevac
         self.wr = self._data.wr
         self._data._lsf = None
+        self._data._nbin = None
 
         
     def __call__(self,labels,wr=None,wave=None):
@@ -1280,6 +1293,7 @@ class DopplerPayneModel(object):
         self._wavevac = self._original_wavevac
         self.wr = self._data.wr
         self._data._lsf = None
+        self._data._nbin = None
         
     def prepare(self,spec):
         """
@@ -1322,6 +1336,10 @@ class DopplerPayneModel(object):
         # Get the LSF array
         tlabels = self.mklabels({'teff':5000,'logg':3.0,'fe_h':0.0})
         tlabels = tlabels[0:33]
+        # Drop any LSF/rebinning saved from a previously prepared spectrum
+        self._data._lsf = None
+        self._data._lsfwave = None
+        self._data._nbin = None
         temp,lsf,lsfwave = prepare_payne_model(self._data,tlabels,self._spec,lsfout=True)
         self._data._lsf = lsf
         self._data._lsfwave = lsfwave
