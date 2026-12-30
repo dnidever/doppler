@@ -1,5 +1,5 @@
 # Keep in step with the dependencies in pyproject.toml
-scipy
+scipy<1.18
 numpy
 matplotlib
 astropy

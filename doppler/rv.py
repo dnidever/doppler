@@ -217,7 +217,7 @@ def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=Tr
             fmt = r'S/N=%5.1f '
             annotarr = [snr]
             for k,name in enumerate(annotlabels):
-                fmt += r''+name+'=%5.1f$\pm$%5.1f  '
+                fmt += name+r'=%5.1f$\pm$%5.1f  '
                 annotarr += [dln.first_el(out[name]),dln.first_el(out[name+'err'])]
             fmt += r' chisq=%5.2f'
             annotarr += [dln.first_el(out['chisq'])]
@@ -259,7 +259,7 @@ def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=Tr
                     fmt = r'S/N=%5.1f '
                     annotarr = [snr]
                     for k,name in enumerate(annotlabels):
-                        fmt += r''+name+'=%5.1f$\pm$%5.1f  '
+                        fmt += name+r'=%5.1f$\pm$%5.1f  '
                         annotarr += [dln.first_el(out[name]),dln.first_el(out[name+'err'])]
                     fmt += r' chisq=%5.2f'
                     annotarr += [dln.first_el(out['chisq'])]
@@ -2966,7 +2966,7 @@ def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verb
     if cornername is not None:
         backend = matplotlib.rcParams['backend']        
         matplotlib.use('Agg')
-        fig = corner.corner(samples, labels=["T$_eff$", "$\log{g}$", "[Fe/H]", "Vrel"], truths=pars)
+        fig = corner.corner(samples, labels=["T$_eff$", r"$\log{g}$", "[Fe/H]", "Vrel"], truths=pars)
         plt.savefig(cornername)
         plt.close(fig)
         print('Corner plot saved to '+cornername)

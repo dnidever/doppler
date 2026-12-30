@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 name = "doppler"
 version = "1.1.32"
 dependencies = [
-  "scipy",
+  "scipy<1.18",  # dlnpyutils 1.0.88 imports a private module that scipy 1.18 removed
   "numpy",
   "matplotlib",
   "astropy",
