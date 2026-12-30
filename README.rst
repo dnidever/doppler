@@ -24,6 +24,14 @@ You can also pip install directly from GitHub::
     pip install git+https://github.com/dnidever/doppler
 
 
+Tests
+-----
+
+Run the fast unit tests, or all tests including the slow validation fits::
+
+    pytest doppler/tests
+    pytest doppler/tests --runslow
+
 Attribution
 -----------
 
@@ -32,7 +40,7 @@ Attribution
 
 If you make use of this code, please cite this work using the DOI::
 
-    Nidever, D. L., Holtzman, H., Chojnowski, S. D., & Ting, Y.-S. 2021, dnidever/doppler, doi:10.5281/zenodo.4906680
+    Nidever, D. L., Holtzman, J., Chojnowski, S. D., & Ting, Y.-S. 2021, dnidever/doppler, doi:10.5281/zenodo.4906680
 
 
     
