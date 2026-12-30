@@ -16,7 +16,7 @@ import astropy
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
-from scipy.ndimage.filters import median_filter
+from scipy.ndimage import median_filter
 from dlnpyutils import utils as dln, bindata
 import dill as pickle
 import functools
@@ -137,7 +137,7 @@ def read(filename=None,format=None):
         if format.lower() not in _readers.keys():
             raise ValueError('reader '+format+' not found')
         # Use the requested reader/format
-        out = _readers[format](filename)
+        out = _readers[format.lower()](filename)
         datacheck(out)
         if out is not None: return out
     # Check if it's spec1d
@@ -217,6 +217,7 @@ def spectrum1d(filename):
     npars = hdu[5].header['NPARS']
     npars1 = hdu[5].header['NPARS1']
     npars2 = hdu[5].header.get('NPARS2')
+    lsfpars = None    # no coefficients, the LSF is given by lsfsigma
     if npars>0:
         lsfpars = np.zeros(npars,float)
         for i in range(npars):
@@ -231,7 +232,8 @@ def spectrum1d(filename):
     cont_func_tab = hdu[7].data
 
     # Create the Spec1D object
-    spec = Spec1D(flux,wave=wave,lsfpars=lsfpars,lsftype=lsftype,lsfxtype=lsfxtype)
+    spec = Spec1D(flux,wave=wave,lsfpars=lsfpars,lsftype=lsftype,lsfxtype=lsfxtype,
+                  lsfsigma=lsfsigma,wavevac=wavevac)
     spec.reader = 'spec1d'
     spec.filename = filename
     spec.err = err
@@ -241,7 +243,7 @@ def spectrum1d(filename):
         spec._cont = cont
     spec.continuum_func = pickle.loads(cont_func_tab['func'][0])
     spec.instrument = instrument
-    spec.wavevac = True
+    spec.normalized = normalized
     if bc is not None: spec.bc = bc
     
     # Add extra attributes
@@ -416,7 +418,7 @@ def apstar(filename):
             if header.get('starflag') is not None and header.get('objid') is not None:
                 validfile = True
     if validfile is False:
-        hdu.close()
+        hdulist.close()
         return None
     
     
@@ -667,16 +669,13 @@ def mastar(filename):
 
     # Get number of extensions
     hdulist = fits.open(filename,verify='fix')
-    nhdu = len(hdulist)
-    hdulist.close()
-    
-    # Check that this has the right format
+    # Check that this has the right format, a table with these columns
     validfile = False
-    if (base.find("mastar-") == -1):
-        # Not much definitive in the header
-        if nhdu>=1:
-            validfile = True
-    if validfile is False:
+    if len(hdulist)>1 and hasattr(hdulist[1],'columns'):
+        names = hdulist[1].columns.names
+        validfile = np.all([c in names for c in ['MANGAID','WAVE','FLUX','IVAR','PREDISP']])
+    hdulist.close()
+    if not validfile:
         return None
     
     # MaStar spec
@@ -696,6 +695,7 @@ def mastar(filename):
     else:
         err = 1.0/np.sqrt(ivar)
         mask = np.zeros(flux.shape,bool)
+    wave = tab["WAVE"].data[0]
     spec = Spec1D(flux,wave=wave,err=err,mask=mask)
     spec.reader = 'mastar'
     spec.filename = filename
@@ -703,7 +703,6 @@ def mastar(filename):
     spec.waveregime = "Optical"
     spec.instrument = "BOSS"        
     spec.ivar = tab["IVAR"].data[0]
-    spec.wave = tab["WAVE"].data[0]
     spec.bitmask = tab["MASK"].data[0]
     spec.disp = tab["DISP"].data[0]
     spec.presdisp = tab["PREDISP"].data[0]
@@ -775,13 +774,14 @@ def imacs(filename):
     wpar = wpar[::-1]    # reverse
     wave = np.poly1d(wpar)(np.arange(npix))
 
-    spec = Spec1D(flux,err=sigma,wave=wave,mask=mask)
+    # The wavelengths are in air.  This must be set here, because changing
+    #  spec.wavevac later converts the wavelengths
+    spec = Spec1D(flux,err=sigma,wave=wave,mask=mask,wavevac=False)
     spec.reader = 'imacs'
     spec.filename = filename
     spec.sptype = "IMACS"
     spec.head = head
     spec.observatory = 'LCO'
-    spec.wavevac = False
     
     return spec
 
@@ -845,12 +845,13 @@ def hydra(filename):
         print('No wavelength information')
         wave = None
 
-    spec = Spec1D(flux,err=sigma,wave=wave,mask=mask)
+    # The wavelengths are in air.  This must be set here, because changing
+    #  spec.wavevac later converts the wavelengths
+    spec = Spec1D(flux,err=sigma,wave=wave,mask=mask,wavevac=False)
     spec.reader = 'hydra'
     spec.filename = filename
     spec.sptype = "HYDRA"
     spec.head = head
-    spec.wavevac = False
     observat = head.get('OBSERVAT')
     if observat is not None:
         spec.observatory = observat.lower()

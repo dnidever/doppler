@@ -1,7 +1,12 @@
+# Keep in step with the dependencies in pyproject.toml
+scipy
 numpy
 matplotlib
 astropy
-scipy
+dill
+dlnpyutils
+pandas
+emcee
+corner
 annieslasso
-#the-cannon
-#git+https://github.com/andycasey/AnniesLasso
+gdown

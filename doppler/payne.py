@@ -35,6 +35,9 @@ warnings.filterwarnings("ignore", message="numpy.ufunc size changed")
 
 cspeed = 2.99792458e5  # speed of light in km/s
 
+VTURB_MAX = 3.0     # largest microturbulence to use, the edge of the Payne training range (km/s)
+VTURB_HOT = 2.0     # microturbulence of stars hotter than 8000 K (km/s)
+
 # Get print function to be used locally, allows for easy logging
 print = utils.getprintfunc() 
 
@@ -66,7 +69,7 @@ def load_model():
     if nfiles>1:
         return PayneModelSet.read(files)
     else:
-        return PayneModel.read(files)
+        return PayneModel.read(files[0])
 
 
 # Load a single or list of Payne models
@@ -146,8 +149,28 @@ def load_models():
     return DopplerPayneModel.read(files)
 
 def check_params(model,params):
-    """ Check input fit or fixed parameters against Payne model labels."""
-    # Check the input labels against the Paybe model labels
+    """
+    Check input fit or fixed parameters against the Payne model labels.
+
+    Names are converted to upper case, and VROT and VMICRO to VSINI and VTURB.
+
+    Parameters
+    ----------
+    model : DopplerPayneModel
+        Model that supplies the allowed labels.
+    params : list or dict
+        Names of the parameters to fit, or dictionary of the values to hold fixed.
+
+    Returns
+    -------
+    params : list or dict
+        Copy of the input with the adjusted names.
+
+    Raises
+    ------
+    ValueError
+        If there are duplicates or a name is not a label of the model.
+    """
 
     if isinstance(params,dict):
         paramdict = params.copy()
@@ -155,6 +178,7 @@ def check_params(model,params):
         isdict = True
     else:
         isdict = False
+    params = [str(p).upper() for p in params]
 
     # Check for duplicates
     uparams = np.unique(np.array(params))
@@ -420,6 +444,65 @@ def prepare_payne_model(model,labels,spec,rv=None,vmacro=None,vsini=None,wave=No
         return outmodel
 
     
+def vturb_relation(teff,logg):
+    """
+    Typical microturbulence of a star from its temperature and gravity.
+
+    This is the value Doppler gives the Payne model when VTURB is neither fitted
+    nor held fixed by the user.
+
+    Parameters
+    ----------
+    teff : float or numpy array
+        Effective temperature (K).
+    logg : float or numpy array
+        Surface gravity (dex, cgs).
+
+    Returns
+    -------
+    vturb : float or numpy array
+        Microturbulence (km/s), between 0 and `VTURB_MAX`.
+
+    Notes
+    -----
+    The relation was fitted to APOGEE DR17 ASPCAP values (S/N>100) and has two parts:
+
+    * log10(vturb) = 0.376 - 0.1048*logg, from giants with logg<3.8 and Teff<6000 K
+      (robust scatter of 0.20 km/s).
+    * An increase with Teff above about 5600 K that is steeper at lower logg, from
+      stars with logg>3 and 5000<Teff<7000 K (robust scatter of 0.27 km/s).
+
+    ASPCAP vturb for dwarfs cooler than about 5500 K sits at the lower limit of its
+    grid (0.3 km/s), so for these the giant relation is extrapolated (0.7-0.9 km/s).
+    There is no calibration for hot stars.  The relation is blended into a constant
+    2.0 km/s between 7000 and 8000 K.
+
+    Metal-poor giants ([Fe/H]<-1) have ASPCAP values about 0.2 km/s above this relation.
+
+    Examples
+    --------
+    .. code-block:: python
+
+         vturb = vturb_relation(4800.0,2.5)
+
+    """
+    teff = np.asarray(teff,dtype=float)
+    logg = np.clip(np.asarray(logg,dtype=float),0.0,5.0)
+    # Cool stars, only depends on logg
+    vturb = 10**(0.376-0.1048*logg)
+    # Extra vturb for warm stars, a smooth ramp in Teff.  No data below logg=3
+    slope = 1.2*np.maximum(1+1.946*(4.0-np.maximum(logg,3.0)),0.0)   # km/s per 1000 K
+    t0,width = 5616.4, 89.9    # start and smoothness of the ramp (K)
+    vturb = vturb + slope*(width/1000)*np.logaddexp(0.0,(teff-t0)/width)
+    vturb = np.minimum(vturb,VTURB_MAX)
+    # Blend into the constant hot star value
+    hot = np.clip((teff-7000.0)/1000.0,0.0,1.0)
+    vturb = (1-hot)*vturb + hot*VTURB_HOT
+    if vturb.ndim==0:
+        return float(vturb)
+    return vturb
+
+
 def mkdxlim(fitparams):
     """
     Make array of parameter changes at which curve_fit should finish.
@@ -492,8 +575,8 @@ def mkinitlabels(labels):
     initpars[labels=='TEFF'] = 5000.0
     initpars[labels=='LOGG'] = 3.5
     initpars[labels.endswith('_H')] = 0.0
-    # Vmicro/Vturb=2.0 km/s by default
-    initpars[(labels=='VTURB') | (labels=='VMICRO')] = 2.0
+    # Typical Vmicro/Vturb for the Teff and logg above
+    initpars[(labels=='VTURB') | (labels=='VMICRO')] = vturb_relation(5000.0,3.5)
     # All abundances, VSINI, VMACRO, RV = 0.0
             
     return initpars
@@ -539,7 +622,7 @@ def mkbounds(labels,initpars=None):
             ubounds[i] = np.minimum(initpars[i]+2,5)
         if par.upper()=='VMICRO' or par.upper()=='VTURB':
             lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = initpars[i]+2
+            ubounds[i] = np.minimum(initpars[i]+2,VTURB_MAX)
         if par.upper().endswith('_H'):
             lbounds[i] = np.maximum(initpars[i]-0.75,-2.5)
             ubounds[i] = np.minimum(initpars[i]+0.75,0.5)
@@ -773,7 +856,7 @@ class PayneModel(object):
         new_coeffs = []
         for c in self._coeffs:
             new_coeffs.append(c.copy())
-        new = PayneModel(new_coeffs,self._dispersion.copy(),self.labels.copy())
+        new = PayneModel(new_coeffs,self._dispersion.copy(),self.labels.copy(),wavevac=self._wavevac)
         return new
 
     
@@ -1237,8 +1320,8 @@ class DopplerPayneModel(object):
         labels = np.zeros(nlabels,float)
         # Set X_H = FE_H
         labels[labelnames.endswith('_H')] = params['FE_H']
-        # Vmicro/Vturb=2.0 km/s by default
-        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = 2.0
+        # Typical Vmicro/Vturb for this Teff and logg.  An input value overwrites it below
+        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = vturb_relation(params['TEFF'],params['LOGG'])
         
         # Deal with alpha abundances
         # Individual alpha elements will overwrite the mean alpha below     
@@ -1335,7 +1418,7 @@ class DopplerPayneModel(object):
         self.wr = dln.minmax(self._dispersion)
         # Get the LSF array
         tlabels = self.mklabels({'teff':5000,'logg':3.0,'fe_h':0.0})
-        tlabels = tlabels[0:33]
+        tlabels = tlabels[:-3]   # leave out VSINI, VMACRO and RV
         # Drop any LSF/rebinning saved from a previously prepared spectrum
         self._data._lsf = None
         self._data._lsfwave = None
@@ -1369,14 +1452,57 @@ class DopplerPayneModel(object):
     def read(cls,mfiles):
         """ Read a set of Payne model files."""
         if dln.size(mfiles)==1:
-            model = PayneModel.read(mfiles)
+            mfile = mfiles if isinstance(mfiles,str) else mfiles[0]
+            model = PayneModel.read(mfile)
         else:
             model = PayneModelSet.read(mfiles)
         return DopplerPayneModel(model)
     
 
 
-class PayneSpecFitter:
+class VturbMixin:
+    """
+    Microturbulence handling shared by PayneSpecFitter and PayneMultiSpecFitter.
+
+    If VTURB is neither fitted nor fixed, then it follows vturb_relation() as Teff
+    and logg change.  Otherwise the fitted or fixed value is used.
+    """
+
+    def setup_vturb(self,labelnames):
+        """
+        Work out how the microturbulence is treated in this fit.
+
+        Parameters
+        ----------
+        labelnames : list
+            Names of all the model labels.
+        """
+        names = list(labelnames)
+        self._vturbname = None
+        for name in ['VTURB','VMICRO']:
+            if name in names:
+                self._vturbname = name
+        self._labelindex = dict(zip(names,range(len(names))))
+        fitted = self._vturbname in self.fitparams
+        fixed = self._vturbname in self.fixparams.keys()
+        self._vturb_default = (self._vturbname is not None) and (not fitted) and (not fixed)
+
+    def set_default_vturb(self,labels):
+        """
+        Set VTURB from the Teff and logg labels if it is not fitted or fixed.
+
+        Parameters
+        ----------
+        labels : numpy array
+            Values of all the model labels.  Modified in place.
+        """
+        if self._vturb_default:
+            teff = labels[self._labelindex['TEFF']]
+            logg = labels[self._labelindex['LOGG']]
+            labels[self._labelindex[self._vturbname]] = vturb_relation(teff,logg)
+
+
+class PayneSpecFitter(VturbMixin):
     """
     This is a special class that helps with least-squares fitting of a Payne model
     to an observed spectrum using functions like curve_fit().
@@ -1413,8 +1539,9 @@ class PayneSpecFitter:
         if fitparams is not None:
             self.fitparams = fitparams
         else:
-            self.fitparams = paynemodel.labels # by default fit all Payne parameters
+            self.fitparams = pmodel.labels # by default fit all Payne parameters
         self._nfit = len(self.fitparams)
+        self.setup_vturb(self.labels)
 
         # Labels FIXED, ALPHAELEM, ELEM arrays
         fixed = np.ones(nlabels,bool)  # all fixed by default
@@ -1430,6 +1557,9 @@ class PayneSpecFitter:
                     fixed[k] = False
                 # Not in FITPARAMS but in FIXPARAMS, FIXED                    
                 elif name in self.fixparams.keys():
+                    fixed[k] = True
+                # ALPHA_H in FIXPARAMS, all alpha elements not fitted themselves are FIXED
+                elif 'ALPHA_H' in self.fixparams.keys():
                     fixed[k] = True
                 # Not in FITPARAMS or FIXPARAMS, but FE_H or ALPHA_H in FITPARAMS, NOT FIXED
                 elif 'FE_H' in self.fitparams or 'ALPHA_H' in self.fitparams:
@@ -1551,8 +1681,8 @@ class PayneSpecFitter:
         labels = np.zeros(nlabels,float)
         # Set X_H = FE_H
         labels[labelnames.endswith('_H')] = params['FE_H']
-        # Vmicro/Vturb=2.0 km/s by default
-        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = 2.0
+        # Typical Vmicro/Vturb for this Teff and logg.  An input value overwrites it below
+        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = vturb_relation(params['TEFF'],params['LOGG'])
         
         # Deal with alpha abundances
         # Individual alpha elements will overwrite the mean alpha below     
@@ -1624,13 +1754,13 @@ class PayneSpecFitter:
                     elif fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        raise ValueError('Cannot derive '+k+' from the fitted labels')
+                        raise ValueError('Cannot derive '+name+' from the fitted labels')
                 # Non-alpha element
                 elif self._label_elem[k] == True:
                     if fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        raise ValueError('Cannot derive '+k+' from the fitted labels')
+                        raise ValueError('Cannot derive '+name+' from the fitted labels')
                 # Other parameters
                 else:
                     ind, = np.where(fitnames==name)
@@ -1645,6 +1775,9 @@ class PayneSpecFitter:
             name = fitnames[gdelem[k]]
             ind, = np.where(labelnames==name)
             labels[ind[0]] = args[gdelem[k]]
+
+        # Keep the default vturb consistent with the current Teff and logg
+        self.set_default_vturb(labels)
         
         return labels
     
@@ -1854,7 +1987,7 @@ class PayneSpecFitter:
         return jac
 
     
-class PayneMultiSpecFitter:
+class PayneMultiSpecFitter(VturbMixin):
     """
     This is a special class that helps with least-squares fitting of a Payne model
     to multiple observed spectra using functions like curve_fit().
@@ -1877,7 +2010,7 @@ class PayneMultiSpecFitter:
     """
     
     def __init__(self,speclist,modlist,fitparams,fixparams={},verbose=False):
-        """ Initialize PayneSpecFitter object."""        
+        """ Initialize PayneMultiSpecFitter object."""        
         # speclist - observed spectrum list
         # modlist - Payne model list
         # fixparams - parameter/label names to fit
@@ -1889,6 +2022,7 @@ class PayneMultiSpecFitter:
         self.fitparams = fitparams
         self.fixparams = dict((key.upper(), value) for (key, value) in fixparams.items()) # all CAPS
         self._initlabels = self.mkinitlabels(fixparams)
+        self.setup_vturb(self._labels)
         
         # Put all of the spectra into a large 1D array
         ntotpix = 0
@@ -1945,6 +2079,9 @@ class PayneMultiSpecFitter:
                     fixed[k] = False
                 # Not in FITPARAMS but in FIXPARAMS, FIXED                    
                 elif name in self.fixparams.keys():
+                    fixed[k] = True
+                # ALPHA_H in FIXPARAMS, all alpha elements not fitted themselves are FIXED
+                elif 'ALPHA_H' in self.fixparams.keys():
                     fixed[k] = True
                 # Not in FITPARAMS or FIXPARAMS, but FE_H or ALPHA_H in FITPARAMS, NOT FIXED
                 elif 'FE_H' in fitparams or 'ALPHA_H' in fitparams:
@@ -2042,8 +2179,8 @@ class PayneMultiSpecFitter:
         labels = np.zeros(nlabels,float)
         # Set X_H = FE_H
         labels[labelnames.endswith('_H')] = params['FE_H']
-        # Vmicro/Vturb=2.0 km/s by default
-        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = 2.0
+        # Typical Vmicro/Vturb for this Teff and logg.  An input value overwrites it below
+        labels[(labelnames=='VTURB') | (labelnames=='VMICRO')] = vturb_relation(params['TEFF'],params['LOGG'])
         
         # Deal with alpha abundances
         # Individual alpha elements will overwrite the mean alpha below     
@@ -2117,13 +2254,13 @@ class PayneMultiSpecFitter:
                     elif fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        raise ValueError('Cannot derive '+k+' from the fitted labels')
+                        raise ValueError('Cannot derive '+name+' from the fitted labels')
                 # Non-alpha element
                 elif self._label_elem[k] == True:
                     if fitfeh is True:
                         labels[k] = args[fehind[0]]
                     else:
-                        raise ValueError('Cannot derive '+k+' from the fitted labels')
+                        raise ValueError('Cannot derive '+name+' from the fitted labels')
                 # Other parameters
                 else:
                     ind, = np.where(fitnames==name)
@@ -2138,6 +2275,9 @@ class PayneMultiSpecFitter:
             name = fitnames[gdelem[k]]
             ind, = np.where(labelnames==name)
             labels[ind[0]] = args[gdelem[k]]
+
+        # Keep the default vturb consistent with the current Teff and logg
+        self.set_default_vturb(labels)
                     
         return labels
     
@@ -2270,10 +2410,12 @@ class PayneMultiSpecFitter:
             step = 5.0
         elif name=='RV':
             step = 0.1
-        elif name=='VROT':
-            step = 0.5
-        elif name=='VMICRO':
-            step = 0.5
+        elif (name=='VROT' or name=='VSINI'):
+            step = 1.0
+        elif (name=='VMICRO' or name=='VTURB'):
+            step = 0.25
+        elif name=='VMACRO':
+            step = 0.25
         elif name.endswith('_H'):
             step = 0.01
         else:

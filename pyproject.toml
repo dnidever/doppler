@@ -14,6 +14,7 @@ dependencies = [
   "astropy",
   "dill",
   "dlnpyutils",
+  "pandas",      # imported by dlnpyutils, which does not declare it
   "emcee",
   "corner",
   "annieslasso",
@@ -38,6 +39,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+test = ["pytest", "pytest-cov"]
 gui = ["PyQt5"]
 cli = [
   "rich",

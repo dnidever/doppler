@@ -281,3 +281,20 @@ def test_cubic_interp_matches_interp1d():
     np.testing.assert_allclose(utils.cubic_interp(x, y, xout), ref, atol=1e-12)
     y[5] = np.nan
     assert np.all(np.isnan(utils.cubic_interp(x, y, xout)))
+
+
+def test_specxcorr_nearly_flat_ccf(monkeypatch):
+    """
+    A CCF with an extremely weak peak does not crash the fit of the peak.
+
+    The first guess of the height used to be below its lower limit of 0.001.
+    """
+    def weak_ccf(template, spec, lag, err):
+        """CCF with a peak of 0.0005 at a lag of 12 pixels."""
+        return 5e-4*np.exp(-0.5*((lag-12)/5.0)**2), np.full(len(lag), 1e-3)
+    monkeypatch.setattr(rv, 'ccorrelate', weak_ccf)
+    wave = 15200*10**(6e-6*np.arange(4000.0))
+    flux = 1+0.01*np.random.default_rng(1).standard_normal(4000)
+    out = rv.specxcorr(wave, np.ones(4000), flux, np.full(4000, 0.01), maxlag=200)
+    assert out['xshift'][0] == pytest.approx(12, abs=4)
+    assert np.isfinite(out['chisq'][0])

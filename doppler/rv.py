@@ -20,7 +20,7 @@ import astropy.units as u
 from astropy.time import Time
 from astropy.coordinates import SkyCoord, EarthLocation
 from astropy.wcs import WCS
-from scipy.ndimage.filters import median_filter,gaussian_filter1d
+from scipy.ndimage import median_filter,gaussian_filter1d
 from dlnpyutils.minpack import curve_fit
 from scipy.optimize import least_squares
 from scipy.interpolate import interp1d
@@ -253,7 +253,7 @@ def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=Tr
                 ax[i].set_title(spec.filename)
                 if ispayne is False:
                     ax[i].annotate(r'S/N=%5.1f   Teff=%5.1f$\pm$%5.1f  logg=%5.2f$\pm$%5.2f  [Fe/H]=%5.2f$\pm$%5.2f   Vrel=%5.2f$\pm$%5.2f   chisq=%5.2f' %
-                                   (snr,out['teff'],out['tefferr'],out['logg'],out['loggerr'],out['feh'],out['feherr'],out['vrel'],out['vrelerr'],out['chisq']),
+                                   ((snr,)+tuple(dln.first_el(out[n]) for n in ['teff','tefferr','logg','loggerr','feh','feherr','vrel','vrelerr','chisq'])),
                                    xy=(np.mean(xr), yr[0]+dln.valrange(yr)*0.05),ha='center')
                 else:
                     fmt = r'S/N=%5.1f '
@@ -738,8 +738,10 @@ def specxcorr(wave=None,tempspec=None,obsspec=None,obserr=None,maxlag=200,errccf
     #---------------------------------------------
     # Some CCF peaks are SOOO wide that they span the whole width
     # do the first one without background subtraction
-    estimates0 = [ccf_diff[best_shiftind0], best_xshift0, 4.0, 0.0]
+    #  The peak can be extremely weak, and then the initial height must be raised to be
+    #  inside of the bounds
     lbounds0 = [1e-3, np.min(lag), 0.1, -np.inf]
+    estimates0 = [np.maximum(ccf_diff[best_shiftind0],2*lbounds0[0]), best_xshift0, 4.0, 0.0]
     ubounds0 =  [np.inf, np.max(lag), np.max(lag), np.inf]
     pars0, cov0 = dln.gaussfit(lag,ccf_diff,estimates0,ccferr,bounds=(lbounds0,ubounds0))
     perror0 = np.sqrt(np.diag(cov0))
@@ -1171,6 +1173,7 @@ def printpars(pars,parerr=None,names=None,units=None):
         else:
             err = parerr[i]
         if err is not None:
+            err = np.ravel(err)[0]    # can be an array with one element
             print('%-6s =  %8.2f +/- %6.3f %-5s' % (names[i],pars[i],err,units[i]))
         else:
             print('%-6s =  %8.2f %-5s' % (names[i],pars[i],units[i]))
@@ -1365,7 +1368,7 @@ def fit_xcorrgrid_payne(spec,model=None,samples=None,verbose=False,maxvel=1000.0
             print('%7.0f  %5.2f  %5.2f  %5.2f  %8.2f  %5.2f  %5.2f' % (samples['teff'][i],samples['logg'][i],samples['feh'][i],
                                                                        samples['alphafe'][i],outstr1['vrel'][0],outstr1['ccpeak'][0],
                                                                        outstr1['chisq'][0]))
-        for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: outstr[n][i] = outstr1[n]
+        for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: outstr[n][i] = outstr1[n][0]
         outstr['teff'][i] = samples['teff'][i]
         outstr['logg'][i] = samples['logg'][i]
         outstr['feh'][i] = samples['feh'][i]
@@ -1382,67 +1385,44 @@ def fit_xcorrgrid_payne(spec,model=None,samples=None,verbose=False,maxvel=1000.0
         print('Initial RV fit:')
         printpars([beststr['teff'],beststr['logg'],beststr['feh'],beststr['alphafe'],beststr['vrel']],
                   [None,None,None,None,beststr['vrelerr']])
-        print('chisq = %5.2f' % beststr['chisq'])
+        print('chisq = %5.2f' % np.ravel(beststr['chisq'])[0])
         
     return beststr, bestmodel
 
 def make_payne_initlabels(labels):
-    """ Make initial guesses for Payne labels."""
+    """
+    Make initial guesses for Payne labels.
 
-    labels = np.char.array(labels).upper()
-    
-    # Initializing the labels array
-    nlabels = len(labels)
-    initpars = np.zeros(nlabels,float)
-    initpars[labels=='TEFF'] = 5000.0
-    initpars[labels=='LOGG'] = 3.5
-    initpars[labels.endswith('_H')] = 0.0
-    # Vmicro/Vturb=2.0 km/s by default
-    initpars[(labels=='VTURB') | (labels=='VMICRO')] = 2.0
-    # All abundances, VSINI, VMACRO, RV = 0.0
-            
-    return initpars
+    Parameters
+    ----------
+    labels : list
+        Label names.
+
+    Returns
+    -------
+    initpars : numpy array
+        Initial value for each label.  See payne.mkinitlabels().
+    """
+    return payne.mkinitlabels(labels)
 
 
 def make_payne_bounds(labels,initpars=None):
-    """ Make upper and lower bounds for Payne labels."""
+    """
+    Make upper and lower bounds for Payne labels.
 
-    if initpars is None:
-        initpars = make_payne_initlabels(labels)
-    nlabels = len(labels)
-    lbounds = np.zeros(nlabels,np.float64)
-    ubounds = np.zeros(nlabels,np.float64)
+    Parameters
+    ----------
+    labels : list
+        Label names.
+    initpars : numpy array, optional
+        Initial values.  Default is to use make_payne_initlabels().
 
-    # Initial guesses and bounds for the fitted parameters
-    for i,par in enumerate(labels):
-        if par.upper()=='TEFF':
-            lbounds[i] = np.maximum(initpars[i]-2000,3000)
-            ubounds[i] = initpars[i]+2000
-        if par.upper()=='LOGG':
-            lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = np.minimum(initpars[i]+2,5)
-        if par.upper()=='VTURB':
-            lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = initpars[i]+2
-        if par.upper().endswith('_H'):
-            lbounds[i] = np.maximum(initpars[i]-0.75,-2.5)
-            ubounds[i] = np.minimum(initpars[i]+0.75,0.5)
-        if par.upper()=='FE_H':
-            lbounds[i] = -2.5
-            ubounds[i] = 0.5
-        if par.upper()=='VSINI':
-            lbounds[i] = np.maximum(initpars[i]-20,0)
-            ubounds[i] = initpars[i]+50
-        if par.upper()=='VMACRO':
-            lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = initpars[i]+2
-        if par.upper()=='RV':
-            lbounds[i] = -1000.0
-            ubounds[i] = 1000.0
-            
-    bounds = (lbounds,ubounds)
-    
-    return bounds
+    Returns
+    -------
+    bounds : tuple
+        Arrays of lower and upper bounds.  See payne.mkbounds().
+    """
+    return payne.mkbounds(labels,initpars=initpars)
 
 
 def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbose=False):
@@ -1526,6 +1506,11 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
             ind, = np.where(np.char.array(fitparams)==name)
             if len(ind)>0:
                 allinitpar[ind[0]] = initpar[name]
+    # Start VTURB at the typical value for the initial Teff and logg
+    if 'VTURB' in fitparams and (initpar is None or 'VTURB' not in initpar.keys()):
+        start = dict(zip(fitparams,allinitpar)) | fixparams
+        allinitpar[fitparams.index('VTURB')] = payne.vturb_relation(start.get('TEFF',5000.0),
+                                                                    start.get('LOGG',3.5))
             
     # Initialize spectral fitter
     sp = payne.PayneSpecFitter(spec,model,fitparams,fixparams,verbose=False)
@@ -1713,7 +1698,7 @@ def fit_mcmc_payne(spec,model=None,fitparams=None,fixparams={},initpar=None,step
     # Get best model
     if nfixparams>0:
         all_labels = fitparams+list(fixparams.keys())
-        all_pars = pars + fixparams.values()
+        all_pars = list(pars)+list(fixparams.values())
     else:
         all_labels = fitparams
         all_pars = pars
@@ -2209,6 +2194,10 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     # Fitting parameters, excluding RV
     if fitparams is None:
         fitparams = ['TEFF','LOGG','FE_H','ALPHA_H']
+    # Check the labels against the Payne model labels
+    fitparams = payne.check_params(model,fitparams)
+    if len(fixparams)>0:
+        fixparams = payne.check_params(model,fixparams)
     if verbose: print('Fitting: '+', '.join(fitparams))
     # Make sure RV is excluded, that is handled separately
     fitparams = np.char.array(fitparams)
@@ -2236,7 +2225,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     hisnr, nhisnr = dln.where(info['snr']>snrcut)
     if nhisnr < np.ceil(0.25*nspec):
         snr = np.flip(np.sort(info['snr']))
-        snrcut = snr[np.maximum(int(np.ceil(0.25*nspec)),np.minimum(4,nspec-1))]
+        snrcut = snr[np.minimum(np.maximum(int(np.ceil(0.25*nspec)),4),nspec-1)]
         if verbose is True:
             print('Lowering S/N cut to %5.1f so at least 25%% of the spectra pass the cut' % snrcut)
         
@@ -2260,7 +2249,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
                 if (outdir is None) & (fdir != ''): figfile = fdir+'/'+figfile
             # Fit the spectrum
             fitparams1 = fitparams+['RV']  # make sure to fit the RV
-            out, bmodel, specm = fit_payne(spec,fitparams=fitparams1,fixparams=fixparams,
+            out, bmodel, specm = fit_payne(spec,model=model,fitparams=fitparams1,fixparams=fixparams,
                                            verbose=verbose,mcmc=mcmc,figfile=figfile,
                                            notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder)
             # Save the "prepared" DopplerPayneModel object, but don't
@@ -2269,15 +2258,15 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
             pmodel.prepare(specm)   # Now prepare the model
             modlist.append(pmodel)
             specmlist.append(specm.copy())
-            info['vhelio'][i] = out['vhelio']
-            info['vrel'][i] = out['vrel']
-            info['vrelerr'][i] = out['vrelerr']
+            info['vhelio'][i] = out['vhelio'][0]
+            info['vrel'][i] = out['vrel'][0]
+            info['vrelerr'][i] = out['vrelerr'][0]
             for k in range(nfitparams):                
                 name = fitparams[k].lower()
-                info[name][i] = out[name]
-                info[name+'err'][i] = out[name+'err']                
-            info['chisq'][i] = out['chisq']
-            info['bc'][i] = out['bc']
+                info[name][i] = out[name][0]
+                info[name+'err'][i] = out[name+'err'][0]
+            info['chisq'][i] = out['chisq'][0]
+            info['bc'][i] = out['bc'][0]
         else:
             if verbose is True:
                 print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))
@@ -2292,7 +2281,6 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
             pmodel = model.copy()   # points to original data
             pmodel.prepare(sp)   # Now prepare the model
             modlist.append(pmodel)
-            specmlist.append(specm.copy())
             # at least need BC
             if speclist[i].bc is None:
                 info['bc'][i] = speclist[i].barycorr()
@@ -2372,7 +2360,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
             # Create parameter list that includes RV at the end
             params1 = list(stelpars1)+[vrel1[i]]
             paramnames1 = fitparams+['RV']
-            parinput1 = dict(zip(paramnames1,params1))
+            parinput1 = dict(zip(paramnames1,params1)) | fixparams
             model1 = modlist[i]
             labels1 = model1.mklabels(parinput1)
             bestm = model1(labels1)
@@ -2412,8 +2400,8 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     final = info.copy()
     for k in range(nfitparams):                
         name = fitparams[k].lower()
-        info[name] = stelpars2[k]
-        info[name+'err'] = stelparerr2[k]
+        final[name] = stelpars2[k]
+        final[name+'err'] = stelparerr2[k]
     final['vrel'] = vrel2
     final['vrelerr'] = vrelerr2
     final['vhelio'] = vhelio2
@@ -2424,7 +2412,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
         # Create parameter list that includes RV at the end
         params1 = list(stelpars2)+[vrel2[i]]
         paramnames1 = fitparams+['RV']
-        parinput1 = dict(zip(paramnames1,params1))
+        parinput1 = dict(zip(paramnames1,params1)) | fixparams
         model1 = modlist[i]
         labels1 = model1.mklabels(parinput1)
         m = model1(labels1)
@@ -2723,7 +2711,7 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
         outstr1 = specxcorr(m.wave,m.flux,obs.flux,obs.err,maxlag)
         if verbose is True:
             print('%7.2f  %5.2f  %5.2f  %5.2f  %5.2f  %5.2f' % (pars[0],pars[1],pars[2],outstr1['vrel'][0],outstr1['ccpeak'][0],outstr1['chisq'][0]))
-        for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: outstr[n][i] = outstr1[n]
+        for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: outstr[n][i] = outstr1[n][0]
         outstr['teff'][i] = pars[0]
         outstr['logg'][i] = pars[1]
         outstr['feh'][i] = pars[2]
@@ -3588,7 +3576,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     hisnr, nhisnr = dln.where(info['snr']>snrcut)
     if nhisnr < np.ceil(0.25*nspec):
         snr = np.flip(np.sort(info['snr']))
-        snrcut = snr[np.maximum(int(np.ceil(0.25*nspec)),np.minimum(4,nspec-1))]
+        snrcut = snr[np.minimum(np.maximum(int(np.ceil(0.25*nspec)),4),nspec-1)]
         if verbose is True:
             print('Lowering S/N cut to %5.1f so at least 25%% of the spectra pass the cut' % snrcut)
         
@@ -3618,17 +3606,17 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
             del pmodels
             specmlist.append(specm.copy())
             del specm
-            info['vhelio'][i] = out['vhelio']
-            info['vrel'][i] = out['vrel']
-            info['vrelerr'][i] = out['vrelerr']    
-            info['teff'][i] = out['teff']
-            info['tefferr'][i] = out['tefferr']
-            info['logg'][i] = out['logg']
-            info['loggerr'][i] = out['loggerr']
-            info['feh'][i] = out['feh']
-            info['feherr'][i] = out['feherr']
-            info['chisq'][i] = out['chisq']
-            info['bc'][i] = out['bc']
+            info['vhelio'][i] = out['vhelio'][0]
+            info['vrel'][i] = out['vrel'][0]
+            info['vrelerr'][i] = out['vrelerr'][0]
+            info['teff'][i] = out['teff'][0]
+            info['tefferr'][i] = out['tefferr'][0]
+            info['logg'][i] = out['logg'][0]
+            info['loggerr'][i] = out['loggerr'][0]
+            info['feh'][i] = out['feh'][0]
+            info['feherr'][i] = out['feherr'][0]
+            info['chisq'][i] = out['chisq'][0]
+            info['bc'][i] = out['bc'][0]
         else:
             if verbose is True:
                 print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))

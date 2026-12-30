@@ -26,7 +26,8 @@ The model whose label range contains the requested labels is used automatically,
 The Payne model is a neural network with 33 labels (Teff, logg, Vmicro, [C/H], [N/H], [O/H], [Na/H], [Mg/H], [Al/H],
 [Si/H], [P/H], [S/H], [K/H], [Ca/H], [Ti/H], [V/H], [Cr/H], [Mn/H], [Fe/H], [Co/H], [Ni/H], [Cu/H], [Ge/H], [Ce/H],
 [Nd/H], [Ba/H], [Eu/H], [La/H], [Y/H], [Sc/H], [Zr/H], [Pr/H], [Yb/H]); |Doppler| can also fit radial velocity, rotational velocity
-and macroturbulence with it.  All models cover 3000-18000A and were trained on synthetic spectra.
+and macroturbulence with it.  If the microturbulence is neither fitted nor fixed, it follows a relation with Teff and logg that was
+calibrated with APOGEE DR17 (``payne.vturb_relation()``).  All models cover 3000-18000A and were trained on synthetic spectra.
 
 |Doppler| also has the ability to simultaneously fit ("jointfit") multiple spectra of a star, with a single set of stellar parameters and elemental
 abundances and separate radial velocities for each spectrum.

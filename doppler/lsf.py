@@ -470,7 +470,7 @@ def ghwingsbin(x,par,binsize=1.0,Wproftype=1):
         w2 = ( x+0.5*binsize - par[:,1])/par[:,2]
         sqr2 = np.sqrt(2)  # some sqrt constants
 
-        y = par[:,0]*(np.atan(w2) - np.atan(w1))/np.pi
+        y = par[:,0]*(np.arctan(w2) - np.arctan(w1))/np.pi
         return y
 
     # 3. Exponential
@@ -527,7 +527,7 @@ def ghwingsbin(x,par,binsize=1.0,Wproftype=1):
         w2 = ( x+0.5*binsize - par[:,1])
         sqr2 = np.sqrt(2)  # some sqrt constants
         
-        y = par[:,0]*(np.atan(w2) - np.atan(w1))/np.pi
+        y = par[:,0]*(np.arctan(w2) - np.arctan(w1))/np.pi
         return y
 
 
@@ -1229,7 +1229,7 @@ class GaussianLsf(Lsf):
         if self.xtype.lower().find('wave') > -1:
             wsigma = xsigma.copy()
             w1 = self.pix2wave(np.array(xcen)+1,order=order)
-            dw = np.abs(w1-w)
+            dw = np.abs(w1-wcen)
             xsigma = wsigma / dw
 
         # Make LSF array

@@ -328,7 +328,7 @@ def gausskernel(wave,vgauss):
     wave : numpy array
        Input 1D wavelength array for which to create the Gaussian kernel.
     vgauss : float
-       The input Gaussian sigma velocity in km/s.
+       The full width at half maximum of the Gaussian in km/s.
 
     Returns
     -------
@@ -479,12 +479,9 @@ def broaden(wave,flux,vgauss=None,vsini=None):
     flux : numpy array
        Flux array of the spectrum.
     vgauss : float
-       The input Gaussian sigma velocity in km/s. Optional.
+       The full width at half maximum of the Gaussian in km/s.  Optional.
     vsini : float
        The rotational velocity in km/s.  Optional.
-    eps : float, optional
-       The linear limb-darkening coefficient (epsilon, 0-1) to use for the
-       rotational profile.  Default is 0.6.
 
     Returns
     -------
@@ -537,9 +534,9 @@ def broaden(wave,flux,vgauss=None,vsini=None):
             # 1D kernel, log wavelengths
             else:
                 gkernel = gausskernel(wave[0:2],vgauss)
-                if (gkernel.ndim==1) and (gkernel[0]>0.99):  # nothing happened
-                    return flux
-                oflux = np.convolve(oflux,gkernel[0,:],mode='same')
+                # A 1D output means that the broadening has no effect
+                if gkernel.ndim==2:
+                    oflux = np.convolve(oflux,gkernel[0,:],mode='same')
             
     # Add Rotational broadening
     if vsini is not None:
@@ -553,9 +550,8 @@ def broaden(wave,flux,vgauss=None,vsini=None):
             # 1D kernel, log wavelengths
             else:
                 rkernel = rotkernel(wave[0:2],vsini)
-                if (rkernel.ndim==1) and (rkernel[0]>0.99):  # nothing happened
-                    return flux                
-                oflux = np.convolve(oflux,rkernel[0,:],mode='same')
+                if rkernel.ndim==2:
+                    oflux = np.convolve(oflux,rkernel[0,:],mode='same')
 
     return oflux
 
@@ -713,7 +709,24 @@ def datadir():
 
 # Split a filename into directory, base and fits extensions
 def splitfilename(filename):
-    """ Split filename into directory, base and extensions."""
+    """
+    Split a filename into directory, base and FITS extension.
+
+    Parameters
+    ----------
+    filename : str
+        Name of the file.
+
+    Returns
+    -------
+    fdir : str
+        Directory, empty if there is none.
+    base : str
+        Name without the directory and FITS extension.
+    ext : str
+        The FITS extension (e.g., ".fits.gz"), empty if there is none.
+    """
+    ext = ''
     fdir = os.path.dirname(filename)
     base = os.path.basename(filename)
     exten = ['.fit','.fits','.fit.gz','.fits.gz','.fit.fz','.fits.fz']

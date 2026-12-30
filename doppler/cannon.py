@@ -383,10 +383,19 @@ class DopplerCannonModelSet(object):
         
     def unprepare(self):
         """ Set back to original."""
-        # Copy the original model back
-        self.nmodel = self._original_model.nmodel
-        self._data = self._original_model._data.copy()
-        self.wavevac = self._original_model.wavevac
+        # Nothing to do if it was never prepared
+        if self.prepared is False:
+            return
+        if getattr(self,'_original_model',None) is not None:
+            # Copy the original model back
+            self.nmodel = self._original_model.nmodel
+            self._data = self._original_model._data.copy()
+            self.wavevac = self._original_model.wavevac
+        else:
+            # A copy of a prepared set, each model has its own original
+            for m in self._data:
+                m.unprepare()
+            self.wavevac = self._data[0].wavevac
         self._original_model = None
         self._prepared = False
         self.flattened = False
@@ -419,6 +428,8 @@ class DopplerCannonModelSet(object):
         for i,m in enumerate(self):
             models.append(m.copy())
         new = DopplerCannonModelSet(models)
+        new._prepared = self._prepared
+        new.flattened = self.flattened
         return new
 
     @classmethod
@@ -810,6 +821,9 @@ class DopplerCannonModel(object):
         
     def unprepare(self):
         """ Set back to original model."""
+        # Nothing to do if it was never prepared
+        if self.prepared is False:
+            return
         # Copy the original model back
         self._data = self._original_model._data.copy()
         self._data_nointerp = None
@@ -879,9 +893,10 @@ class DopplerCannonModel(object):
         new._prepared = self._prepared
         new.flattened = self.flattened
         # Copy _original_model and _specwave
-        if hasattr(self,'_specwave'):
+        # They are None after unprepare()
+        if getattr(self,'_specwave',None) is not None:
             new._specwave = self._specwave.copy()
-        if hasattr(self,'_original_model'):
+        if getattr(self,'_original_model',None) is not None:
             new._original_model = self._original_model.copy()
         return new
     

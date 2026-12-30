@@ -5,6 +5,8 @@
 from __future__ import print_function
 
 import os
+import sys
+import logging
 import time
 import numpy as np
 import doppler
@@ -14,7 +16,7 @@ from argparse import ArgumentParser
 from dlnpyutils import utils as dln
 import subprocess
 import traceback
-import importlib as imp
+import importlib.util
 try:
     import __builtin__ as builtins # Python 2
 except ImportError:
@@ -131,8 +133,8 @@ if __name__ == "__main__":
         if os.path.exists(reader):
             readerfile = reader
             reader = os.path.basename(readerfile)[:-3]
-            spec = imp.util.spec_from_file_location(reader, readerfile)
-            readermodule = imp.util.module_from_spec(spec)
+            spec = importlib.util.spec_from_file_location(reader, readerfile)
+            readermodule = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(readermodule)
             readerfunc = getattr(readermodule,reader)
             doppler.reader.register(reader,readerfunc)
@@ -208,8 +210,9 @@ if __name__ == "__main__":
                 # Add SPECM??
 
             except Exception as e:
+                # Always report a failure, not only in verbose mode
+                print('Doppler failed on '+f+' '+str(e),file=sys.stderr)
                 if verbose is True:
-                    print('Doppler failed on '+f+' '+str(e))
                     traceback.print_exc()
 
 
