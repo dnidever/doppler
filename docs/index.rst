@@ -48,22 +48,23 @@ Description
 
 The default, multi-step approach using the Cannon is:
 
-1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H] parameter space.  Cool stars are sampled at
-   [Fe/H]=-0.5 and -2.0 (so that metal-poor stars are not matched to hot-star templates), and hot stars at solar [Fe/H].
-2. Get improved Cannon stellar parameters using initial RV, tweak the continuum and mask discrepant pixels.
-3. Improved RV using better Cannon template.
-4. Improved Cannon stellar parameters.
-5. Full least-squares fitting of all stellar parameters and RV (``scipy.optimize.curve_fit`` with ``diff_step=1e-4``).
+1. Compare the spectrum with a rough sampling of the Teff/logg/[Fe/H] parameter space at all velocities.  Cool stars are
+   sampled at [Fe/H]=-0.5 and -2.0 (so that metal-poor stars are not matched to hot-star templates), and hot stars at solar
+   [Fe/H].  The comparison uses the uncertainties of the pixels and allows for errors in the continuum.
+2. Least-squares fitting of all stellar parameters and RV (``scipy.optimize.curve_fit`` with ``diff_step=1e-4``), starting at
+   up to four different temperatures that fit well in the previous step, a metal-poor star, and, for faint spectra, up to four
+   other velocities.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit is redone, two times.
+   Then the best solution is kept.
    For hot stars (initial Teff >= 8500 K) a Gaussian prior of 0.0 +/- 0.3 is put on [Fe/H]; see :ref:`hotstars`.
-6. Fine grid in RV around the least-squares RV, holding the labels fixed.  The grid half-width is set by the RV uncertainty
+3. Fine grid in RV around the least-squares RV, holding the labels fixed.  The grid half-width is set by the RV uncertainty
    (10-30 km/s) and the minimum is found with a parabola fit (``rv.fine_rv_grid``), so the RV is not quantized to the grid spacing.
-7. Run MCMC (if requested).
+4. Run MCMC (if requested).
 
 The approach with the Payne is:
 
-1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H]/[alpha/Fe] parameter space.
+1. Compare the spectrum with a rough sampling of the Teff/logg/[Fe/H]/[alpha/Fe] parameter space at all velocities.
 2. Least-squares fitting of the basic Payne labels and RV, starting at up to four different temperatures that fit well in the
-   previous step.  This avoids local minima.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit
+   previous step, and other velocities if the spectrum is faint.  This avoids local minima.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit
    is redone, two times.  Then the best solution is kept.  Every label can take any value that the network was trained on.
 3. If abundances of individual elements are requested, fit all labels together.  The elements start at the [Fe/H] and [alpha/H]
    of the previous step.  Tweak the continuum, mask discrepant pixels, and redo the fit.

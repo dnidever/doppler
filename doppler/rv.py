@@ -87,7 +87,11 @@ def mute():
     sys.stderr = saved_stderr
 
     
-def tweakcontinuum(spec,model,smlen=None,usepoly=False,polyorder=3):
+# Typical relative error of the first continuum, for tweakcontinuum()
+CONTINUUM_ERROR = 0.05
+
+
+def tweakcontinuum(spec,model,smlen=None,usepoly=False,polyorder=3,conterr=None):
     """
     Tweak the continuum normalization of an observed spectrum using a good-fit model.
 
@@ -98,18 +102,33 @@ def tweakcontinuum(spec,model,smlen=None,usepoly=False,polyorder=3):
     model : Spec1D object
          Model spectrum on the same wavelengths.
     smlen : float, optional
-         Gaussian smoothing length of the observed/model ratio in pixels.  Default is
+         Gaussian smoothing length (FWHM) of the observed/model ratio in pixels.  Default is
          a tenth of the spectrum.
     usepoly : bool, optional
          Fit the ratio with a low-order polynomial instead of smoothing it.
          Default is False.
     polyorder : int, optional
          Order of the polynomial.  Default is 3.
+    conterr : float, optional
+         Typical relative error of the continuum on the scale of `smlen`.  Corrections that
+         are more uncertain than this are reduced.  Default is CONTINUUM_ERROR.
 
     Returns
     -------
     spec : Spec1D object
          Copy of the spectrum with the new continuum.  The input is not changed.
+
+    Notes
+    -----
+    The ratio is the best-fitting scale of the model, with inverse-variance weights.  Pixels
+    that are negative because of noise are used as well, otherwise the continuum of a faint
+    spectrum would be too high.
+
+    With smoothing, the ratio is a straight line times a smooth correction.  The correction
+    is multiplied by conterr**2/(conterr**2+sigma**2), where sigma is its uncertainty.
+    For bright spectra this is 1.  For faint ones, the full correction would mostly fit noise
+    and could turn the features of a star into continuum, so that a model without
+    features fits as well as the right one.
     """
 
     if model is None or hasattr(model,'flux')==False:
@@ -118,48 +137,54 @@ def tweakcontinuum(spec,model,smlen=None,usepoly=False,polyorder=3):
     
     if smlen is None:
         smlen = spec.npix/10.0
+    if conterr is None:
+        conterr = CONTINUUM_ERROR
         
     if hasattr(spec,'cont') is False:
         spec.cont = spec.flux.copy()*0+1
 
+    sigpix = smlen/2.35482
+    x = np.linspace(-1,1,spec.npix)
+
+    def weighted_polyfit(ratio,wt,order):
+        """Polynomial fit of the ratio with weights, evaluated for all pixels."""
+        return np.polyval(np.polyfit(x,ratio,order,w=np.sqrt(wt)),x)
+
     # Loop over orders
     for i in range(spec.norder):
-        if spec.norder==1:
-            ratio = spec.flux/model.flux
-            mask = spec.mask
-            gd,ngd,bd,nbd = dln.where((mask==False) & (spec.flux>0) & np.isfinite(spec.flux),comp=True)            
+        ind = slice(None) if spec.norder==1 else (slice(None),i)
+        flux, err, mflux = spec.flux[ind], spec.err[ind], model.flux[ind]
+        good = np.isfinite(flux) & np.isfinite(err) & np.isfinite(mflux)
+        good &= (err > 0) & (err < 1e20) & (mflux > 0)
+        if spec.mask is not None:
+            good &= (spec.mask[ind]==False)
+        if np.sum(good) < 10: continue
+        ratio = np.ones(spec.npix,float)
+        ratio[good] = flux[good]/mflux[good]
+        wt = np.zeros(spec.npix,float)
+        wt[good] = (mflux[good]/err[good])**2     # inverse variance of the ratio
+        wt /= np.max(wt)
+        wtscale = np.max((mflux[good]/err[good])**2)
+        if usepoly:
+            sm = weighted_polyfit(ratio,wt,polyorder)
         else:
-            ratio = spec.flux[:,i]/model.flux[:,i]
-            mask = spec.mask[:,i]
-            gd,ngd,bd,nbd = dln.where((mask==False) & (spec.flux[:,i]>0) & np.isfinite(spec.flux[:,i]),comp=True)
-        # Set bad pixels to NaN, gsmooth masks those out
-        if nbd>0:
-            ratio[bd] = np.nan
-        ratio[0] = np.nanmedian(ratio[0:int(smlen/2)])
-        ratio[-1] = np.nanmedian(ratio[-int(smlen/2):-1])
-        # Use Gaussian Smoothing
-        if usepoly is False:
-            sm = dln.gsmooth(ratio,smlen,boundary='extend')
-        # Use low-order,polynomial
-        else:
-            x = np.linspace(-1,1,spec.npix)
-            coef = dln.poly_fit(x[gd],ratio[gd]-1,polyorder)
-            sm = dln.poly(x,coef)+1
-        # Deal with any remaining NaNs
-        bd, = np.where(np.isfinite(sm)==False)
-        if len(bd)>0:
-            sm[bd] = 1.0
-        if spec.norder==1:
-            spec.cont *= sm
-            spec.flux /= sm
-            spec.err /= sm
-        else:
-            spec.cont[:,i] *= sm
-            spec.flux[:,i] /= sm
-            spec.err[:,i] /= sm
+            line = weighted_polyfit(ratio,wt,1)
+            line = np.maximum(line,0.1)
+            sumwt = gaussian_filter1d(wt,sigpix,mode='constant',truncate=5)
+            sumwt = np.maximum(sumwt,1e-20)
+            corr = gaussian_filter1d(wt*(ratio/line-1),sigpix,mode='constant',truncate=5)/sumwt
+            # Variance of the weighted mean.  The square of a Gaussian kernel is a kernel that
+            #  is narrower by sqrt(2), times 1/(2*sqrt(pi)*sigma)
+            var = gaussian_filter1d(wt,sigpix/np.sqrt(2),mode='constant',truncate=5)
+            var *= 1/(2*np.sqrt(np.pi)*sigpix)/sumwt**2/wtscale
+            sm = line*(1+corr*conterr**2/(conterr**2+var))
+        # The continuum has to stay positive
+        sm = np.where(np.isfinite(sm),np.maximum(sm,0.1),1.0)
+        spec.cont[ind] *= sm
+        spec.flux[ind] /= sm
+        spec.err[ind] /= sm
             
     return spec
-
 
 def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=True,figsize=10,ispayne=False):
     """
@@ -1003,7 +1028,8 @@ def normspec(spec=None,ncorder=6,fixbadpix=True,noerrcorr=False,
         #poly_err = dln.poly(x,coef_err)
         #cont1 -= 2*dln.poly_err   # is this right????
         med_yerr = np.median(smyerr)                          # median error
-        cont1 -= 2*med_yerr
+        # The continuum of a very faint spectrum must stay positive
+        cont1 = np.maximum(cont1-2*med_yerr,0.3*np.abs(cont1))
 
     # Second iteration
     #-----------------
@@ -1022,7 +1048,7 @@ def normspec(spec=None,ncorder=6,fixbadpix=True,noerrcorr=False,
 
     # Subtract smoothed error again
     if (yerr is not None) & (noerrcorr is False):    
-      cont2 -= med_yerr/cont1
+      cont2 = np.maximum(cont2-med_yerr/cont1,0.3*np.abs(cont2))
 
     # Final continuum
     cont = cont1*cont2  # final continuum
@@ -1690,8 +1716,257 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
 ROUGH_TOL = 1e-5
 
 
+def chisqlag(obs,template,lag,npoly=2):
+    """
+    Compare a spectrum with a template at many velocities at once.
+
+    At each lag the template is multiplied by a low-order polynomial, which takes out
+    errors in the continuum, and fitted to the spectrum with inverse-variance weights.
+
+    Parameters
+    ----------
+    obs : Spec1D object
+         The observed spectrum, on a logarithmic wavelength scale.
+    template : Spec1D object
+         The template at zero velocity, on the same wavelength scale.
+    lag : numpy array
+         Consecutive integer shifts of the template (pixels).
+    npoly : int, optional
+         Number of polynomial coefficients for each order.  Default is 2.
+
+    Returns
+    -------
+    dchisq : numpy array
+         How much lower the total chi-squared is with the template than with only the
+         polynomial, for each lag.  The largest value is the best velocity.
+    chisq0 : float
+         Total chi-squared with only the polynomial at the first lag.
+    npix : int
+         Number of pixels used.
+
+    Notes
+    -----
+    A cross-correlation gives all pixels the same weight, and its peak depends on the
+    continuum.  For faint spectra, it finds the wrong velocity more often than this.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         dchisq, chisq0, npix = chisqlag(obs,template,np.arange(-100,101))
+
+    """
+    nw = obs.flux.shape[0]
+    flux,err,tflux = [a.reshape(nw,-1) for a in (obs.flux,obs.err,template.flux)]
+    x = np.linspace(-1,1,nw)
+    ind = np.add.outer(np.arange(npoly),np.arange(npoly))
+    dchisq,chisq0,npix = np.zeros(len(lag)),0.0,0
+    for o in range(flux.shape[1]):
+        good = np.isfinite(flux[:,o]) & np.isfinite(err[:,o]) & (err[:,o]>0) & (err[:,o]<1e10)
+        if np.sum(good) <= 2*npoly: continue
+        wt = np.zeros(nw,float)
+        wt[good] = 1/err[good,o]**2
+        wtflux = wt*np.where(good,flux[:,o],0.0)
+        tgood = np.isfinite(tflux[:,o]) & (tflux[:,o]>0)
+
+        def explained(a):
+            """Chi-squared explained by a polynomial times `a`, at each lag."""
+            rhs = np.array([_lagsum(a,wtflux*x**k,lag) for k in range(npoly)]).T
+            sums = np.array([_lagsum(a**2,wt*x**k,lag) for k in range(2*npoly-1)]).T
+            mat = sums[:,ind]
+            # Tiny ridge, in case there is no overlap
+            mat = mat + (1e-10*np.trace(mat,axis1=1,axis2=2)+1e-30)[:,None,None]*np.eye(npoly)
+            return np.sum(rhs*np.linalg.solve(mat,rhs[:,:,None])[:,:,0],axis=1)
+
+        flat = explained(tgood.astype(float))
+        dchisq += explained(np.where(tgood,tflux[:,o],0.0))-flat
+        chisq0 += np.sum(wtflux[good]*flux[good,o])-flat[0]
+        npix += np.sum(good)
+    return dchisq,chisq0,npix
+
+
+# Weak prior for the choice between solutions, see solution_penalty()
+PRIOR_RVSIGMA = 300.0      # km/s
+PRIOR_HOTTEFF = 10000.0    # K
+PRIOR_HOTFRAC = 0.01
+
+
+def solution_penalty(teff,rv):
+    """
+    Chi-squared penalty for solutions that are unlikely before looking at the spectrum.
+
+    Parameters
+    ----------
+    teff : float or numpy array
+         Effective temperature (K).
+    rv : float or numpy array
+         Radial velocity (km/s).
+
+    Returns
+    -------
+    penalty : float or numpy array
+         -2*ln(prior), to add to the total chi-squared.
+
+    Notes
+    -----
+    The prior is a Gaussian in velocity with a sigma of 300 km/s, and 1% for stars hotter
+    than 10,000 K.  This is only 9 at 900 km/s and 9.2 for hot stars.  It decides between solutions
+    that fit a faint spectrum equally well.  In bright spectra, wrong solutions are
+    worse by much more than this, so real hot or fast stars are still found.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         penalty = solution_penalty(12000.0,-50.0)
+
+    """
+    hot = np.asarray(teff) >= PRIOR_HOTTEFF
+    return (rv/PRIOR_RVSIGMA)**2 + np.where(hot,-2*np.log(PRIOR_HOTFRAC),0.0)
+
+
+def find_starts(spec,getmodel,samples,maxvel=1000.0,nstarts=4,nvelstarts=4,maxdchisq=25.0,
+                maxratio=1.08,metalpoor=False,prior=True,verbose=False):
+    """
+    Find starting points for the least-squares fits, from templates at all velocities.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum, normalized and masked.
+    getmodel : function
+         Returns the template (Spec1D object) at zero velocity for one row of `samples` and
+         a wavelength array, or None if the models do not cover it.
+    samples : numpy structured array
+         Parameters of the templates, with columns teff (K), logg, feh and optionally alphafe.
+    maxvel : float, optional
+         The maximum velocity (km/s).  Default is 1000 km/s.
+    nstarts : int, optional
+         Largest number of starting points with different temperatures.  Default is 4.
+    nvelstarts : int, optional
+         Largest number of additional starting points at other velocities.  Default is 4.
+    maxdchisq : float, optional
+         Other velocities are only used if their total chi-squared is higher than the best one
+         by less than this, in units of the reduced chi-squared.  Default is 25 (5 sigma).
+    maxratio : float, optional
+         See select_starts().  Default is 1.08.
+    metalpoor : bool, optional
+         See select_starts().  Default is False.
+    prior : bool, optional
+         Use the weak prior of solution_penalty().  Default is True.
+    verbose : bool, optional
+         Verbose output.  This is False by default.
+
+    Returns
+    -------
+    starts : list of dict
+         Starting values of TEFF, LOGG, FE_H, RV, and ALPHA_H if `samples` has alphafe.
+
+    Notes
+    -----
+    Bright spectra have only one plausible velocity.  For faint ones, noise can make a
+    wrong velocity slightly better than the right one with these coarse templates, so
+    all plausible velocities have to be fitted.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         starts = find_starts(spec,lambda s,wave: models([s['teff'],s['logg'],s['feh']],rv=0,wave=wave),
+                              default_xcorr_samples_cannon())
+
+    """
+    print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging
+
+    # Put the spectrum on a logarithmic wavelength scale
+    wavelog = utils.make_logwave_scale(spec.wave,vel=0.0)
+    obs = spec.interp(wavelog)
+    dwlog = np.median(dln.slope(np.log10(wavelog)))
+    maxlag = np.maximum(int(np.ceil(np.log10(1+maxvel/cspeed)/dwlog)),10)
+    maxlag = np.minimum(maxlag,wavelog.shape[0]-1)
+    lag = np.arange(-maxlag,maxlag+1)
+    vel = (10**(lag*dwlog)-1)*cspeed
+
+    # Chi-squared of each template at all velocities
+    grid = np.zeros(len(samples),dtype=[(n,float) for n in samples.dtype.names]+[('vrel',float),('chisq',float)])
+    for n in samples.dtype.names: grid[n] = samples[n]
+    grid['chisq'] = np.inf
+    dchisq = np.full((len(samples),len(lag)),-np.inf)
+    for i in range(len(samples)):
+        template = getmodel(samples[i],wavelog)
+        if template is None: continue    # outside of the model ranges
+        dchisq[i],chisq0,npix = chisqlag(obs,template,lag)
+        if npix==0:
+            raise ValueError('No good pixels')
+    if not np.any(np.isfinite(dchisq)):
+        raise ValueError('The models do not cover any of the samples')
+    # Reduced chi-squared, if the errors are too small or the templates do not match
+    redchisq = np.maximum((chisq0-np.max(dchisq))/npix,1.0)
+    if prior:
+        dchisq -= redchisq*solution_penalty(samples['teff'][:,None],vel)
+    for i in range(len(samples)):
+        k = np.argmax(dchisq[i])
+        if not np.isfinite(dchisq[i,k]): continue
+        grid['vrel'][i] = np.interp(k+_parabola_offset(dchisq[i],k),np.arange(len(lag)),vel)
+        grid['chisq'][i] = np.sqrt(np.maximum(chisq0-dchisq[i,k],0)/npix)
+    starts = select_starts(grid,nstarts=nstarts,maxratio=maxratio,metalpoor=metalpoor)
+
+    # Other velocities that are nearly as good
+    best = np.max(dchisq,axis=0)
+    limit = np.max(best)-maxdchisq*redchisq
+    # Peaks closer than the width of the peak are the same solution.  The width comes from
+    #  the best template fitted to itself.
+    template = getmodel(samples[np.argmin(grid['chisq'])],wavelog)
+    template.err = np.where(np.isfinite(template.flux) & (template.flux>0),1.0,1e30)
+    auto,_,_ = chisqlag(template,template,lag)
+    low, = np.where(auto[maxlag:] < 0.5*auto[maxlag])
+    halfwidth = low[0] if len(low)>0 else maxlag
+    minsep = vel[maxlag+np.minimum(np.maximum(2*halfwidth,3),maxlag)]
+    peak = np.r_[False,(best[1:-1]>=best[:-2]) & (best[1:-1]>=best[2:]),False] & (best>limit)
+    nvel = 0
+    for k in np.where(peak)[0][np.argsort(-best[peak],kind='stable')]:
+        if nvel==nvelstarts: break
+        if any(abs(vel[k]-s['RV']) < minsep for s in starts): continue
+        row = grid[[np.argmax(dchisq[:,k])]].copy()
+        row['vrel'] = np.interp(k+_parabola_offset(best,k),np.arange(len(lag)),vel)
+        starts += select_starts(row)
+        nvel += 1
+
+    if verbose:
+        print('Starting points:')
+        print('   TEFF   LOGG   FEH     VREL')
+        for s in starts:
+            print('%7.0f  %5.2f  %5.2f  %7.2f' % (s['TEFF'],s['LOGG'],s['FE_H'],s['RV']))
+    return starts
+
+
+def _parabola_offset(y,k):
+    """
+    Position of a maximum between the pixels, with a parabola through three points.
+
+    Parameters
+    ----------
+    y : numpy array
+         The values.
+    k : int
+         Index of the maximum.
+
+    Returns
+    -------
+    offset : float
+         Offset from `k` (pixels), between -0.5 and 0.5.
+    """
+    if k==0 or k==len(y)-1: return 0.0
+    curve = y[k-1]-2*y[k]+y[k+1]
+    if not np.isfinite(curve) or curve >= 0: return 0.0
+    return float(np.clip(0.5*(y[k-1]-y[k+1])/curve,-0.5,0.5))
+
+
 def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=False,polyorder=3,
-                   verbose=False):
+                   prior=True,verbose=False):
     """
     Least-squares fits from several starting points.  The best solution is kept.
 
@@ -1718,6 +1993,9 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
          Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
     polyorder : int, optional
          Order of the polynomial.  Default is 3.
+    prior : bool, optional
+         Use the weak prior of solution_penalty() to choose the best solution.  The
+         fits themselves do not use it.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
 
@@ -1745,7 +2023,8 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
     Each starting point is used twice: with the original continuum, and with one that
     was tweaked with the model of the starting point.  The second one is better for
     most cool stars, but for hot stars it can remove part of the broad hydrogen lines.
-    So it is only used if its `chisq` is lower by more than 0.1%.
+    So it is only used if its `chisq` is lower by more than 0.1%, or less for faint
+    spectra, where the noise is larger than the errors of the models.
     """
     print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging
 
@@ -1771,7 +2050,7 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
         newspec = tweakcontinuum(cand['spec'],cand['model'],usepoly=usepoly,polyorder=polyorder)
         newspec = utils.maskdiscrepant(newspec,cand['model'],verbose=verbose)
         out,bmodel = lsqfit(newspec,getpars(cand['out']),tol)
-        return dict(cand,out=out,model=bmodel,spec=newspec)
+        return dict(cand,out=out,model=bmodel,spec=newspec,pars=getpars(out))
 
     def set_chisq(cands):
         """
@@ -1785,7 +2064,18 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
         good = np.all([c['spec'].err < 1e20 for c in cands],axis=0)
         for c in cands:
             resid = (c['spec'].flux-c['model'].flux)[good]/c['spec'].err[good]
-            c['chisq'] = np.sqrt(np.mean(resid**2))*(1.001 if c['pretweaked'] else 1.0)
+            c['chisq'] = np.sqrt(np.mean(resid**2))
+            c['npix'] = len(resid)
+        if prior:
+            redchisq = max(min(c['chisq'] for c in cands)**2,1.0)
+            for c in cands:
+                penalty = solution_penalty(c['pars'].get('TEFF',0.0),c['pars'].get('RV',0.0))
+                c['chisq'] = np.sqrt(c['chisq']**2+redchisq*penalty/c['npix'])
+        # Only as far as the models do not match the spectrum.  If the noise dominates, then
+        #  0.1% can be a very significant difference in the total chi-squared.
+        handicap = 0.001*np.clip(min(c['chisq'] for c in cands)**2-1,0,1)
+        for c in cands:
+            if c['pretweaked']: c['chisq'] *= 1+handicap
 
     # First fits
     cands,error = [],None
@@ -1799,7 +2089,7 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
                 startspec = tweakcontinuum(spec,startmodel(start),usepoly=usepoly,polyorder=polyorder)
             try:
                 out,bmodel = lsqfit(startspec,start,roughtol)
-                cand = {'out':out,'model':bmodel,'spec':startspec,'pretweaked':pretweaked}
+                cand = {'out':out,'model':bmodel,'spec':startspec,'pretweaked':pretweaked,'pars':getpars(out)}
                 cands.append(refit(cand,roughtol) if tweak else cand)
             except RuntimeError as e:    # curve_fit() did not converge, other starts may
                 error = e
@@ -1830,7 +2120,7 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
 
 
 def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=True,
-                         usepoly=False,polyorder=3,verbose=False):
+                         usepoly=False,polyorder=3,prior=True,verbose=False):
     """
     Least-squares fits from several starting points.  The best solution is kept.
 
@@ -1857,6 +2147,9 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
          Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
     polyorder : int, optional
          Order of the polynomial.  Default is 3.
+    prior : bool, optional
+         Use the weak prior of solution_penalty() to choose the best solution.  The
+         fits themselves do not use it.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
 
@@ -1895,7 +2188,7 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
     return fit_multistart(spec,[start | fixparams for start in starts],lsqfit,
                           startmodel=lambda pars: model(model.mklabels(pars)),
                           getpars=lambda out: dict(zip(out['labels'][0],out['pars'][0])),
-                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,verbose=verbose)
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose)
 
 
 def mcmc_delta_payne(labels):
@@ -2061,7 +2354,7 @@ def fit_mcmc_payne(spec,model=None,fitparams=None,fixparams={},initpar=None,step
 
 def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
               verbose=False,figfile=None,mcmc=False,cornername=None,nthreads=None,
-              notweak=False,tpoly=False,tpolyorder=3,nstarts=4):
+              notweak=False,tpoly=False,tpolyorder=3,nstarts=4,prior=True):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Payne model.
 
@@ -2105,6 +2398,9 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
          Largest number of temperatures from the cross-correlation to start the least
          squares fit at.  Fewer are used if one is clearly the best, and only one if there
          is an estimate of TEFF or it is held fixed.  Default is 4.
+    prior : bool, optional
+         Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
+           fit equally well.  See solution_penalty().  Default is True.
 
     Returns
     -------
@@ -2181,10 +2477,15 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         if 'TEFF' in ukeys and 'LOGG' in ukeys and 'FE_H' in ukeys and 'RV' in ukeys:
             doxcorr = False
     if doxcorr:
-        _, _, grid = fit_xcorrgrid_payne(specm,model,verbose=verbose,maxvel=1000.0,returngrid=True)
-        # Only one start if the temperature is known
+        def getmodel(s,wave):
+            """Payne template for find_starts()."""
+            return model(model.mklabels({'teff':s['teff'],'logg':s['logg'],'fe_h':s['feh'],
+                                         'alpha_h':s['alphafe']+s['feh'],'rv':0.0}),wave=wave)
+        # Only one start if the temperature is known, and one velocity if the velocity is
         known = 'TEFF' in fixparams or (estimates is not None and 'TEFF' in ukeys)
-        starts = select_starts(grid,nstarts=1 if known else nstarts)
+        knownrv = 'RV' in fixparams or (estimates is not None and 'RV' in ukeys)
+        starts = find_starts(specm,getmodel,default_xcorr_samples_payne(),nstarts=1 if known else nstarts,
+                             nvelstarts=0 if knownrv or nstarts==1 else 4,prior=prior,verbose=verbose)
     else:
         starts = [{'TEFF':uest['TEFF'],'LOGG':uest['LOGG'],'FE_H':uest['FE_H'],
                    'ALPHA_H':uest['FE_H'],'RV':uest['RV']}]
@@ -2214,7 +2515,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     #  pixels that are very discrepant from the best-fit model
     tweakpars = {'usepoly':tpoly,'polyorder':tpolyorder}
     lsout, lsmodel, specm = fit_multistart_payne(specm,model,starts,fitparams=basicparams,fixparams=fixparams,
-                                                 tweak=not notweak,verbose=verbose,**tweakpars)
+                                                 tweak=not notweak,prior=prior,verbose=verbose,**tweakpars)
     if len(elements)>0:
         initpar = dict(zip(basicparams,lsout['pars'][0]))
         if estimates is not None:    # the basic fit has no estimates of these
@@ -3225,7 +3526,7 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
 
 
 def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3),tweak=True,
-                          usepoly=False,polyorder=3,verbose=False):
+                          usepoly=False,polyorder=3,prior=True,verbose=False):
     """
     Least-squares Cannon fits from several starting points.  The best solution is kept.
 
@@ -3252,6 +3553,8 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
          Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
     polyorder : int, optional
          Order of the polynomial.  Default is 3.
+    prior : bool, optional
+         Use the weak prior of solution_penalty() to choose the best solution.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
 
@@ -3271,7 +3574,7 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
 
     Notes
     -----
-    See fit_multistart() for how the best solution is chosen.  The prior is not part of
+    See fit_multistart() for how the best solution is chosen.  The [Fe/H] prior is not part of
     the `chisq` that is compared.
 
     Example
@@ -3296,7 +3599,7 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
     return fit_multistart(spec,starts,lsqfit,
                           startmodel=lambda p: models(teff=p['TEFF'],logg=p['LOGG'],feh=p['FE_H'],rv=p['RV']),
                           getpars=lambda out: dict(zip(names,out['pars'][0])),
-                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,verbose=verbose)
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose)
 
 
 def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verbose=False):
@@ -3408,7 +3711,7 @@ def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verb
 
 def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figfile=None,
                cornername=None,retpmodels=False,nthreads=None,notweak=False,tpoly=False,
-               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3),nstarts=4):
+               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3),nstarts=4,prior=True):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -3454,6 +3757,9 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
          Largest number of starting points for the least-squares fit, taken from the
            cross-correlation with models of different temperatures.  Default is 4.
            One more, for a metal-poor star, is added if needed.
+    prior : bool, optional
+         Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
+           fit equally well.  See solution_penalty().  Default is True.
 
     Returns
     -------
@@ -3522,10 +3828,14 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
         uest = {k.upper():estimates[k] for k in estimates.keys() if k.upper() in ['TEFF','LOGG','FE_H','RV']}
         doxcorr = len(uest)<4
     if doxcorr:
-        _, _, grid = fit_xcorrgrid_cannon(specm,models,verbose=verbose,maxvel=1000.0,returngrid=True)
-        # Only one start if the temperature is known
+        def getmodel(s,wave):
+            """Cannon template for find_starts()."""
+            return models([s['teff'],s['logg'],s['feh']],rv=0,wave=wave)
+        # Only one start if the temperature is known, and one velocity if the velocity is
         known = 'TEFF' in uest
-        starts = select_starts(grid,nstarts=1 if known else nstarts,metalpoor=not known and nstarts>1)
+        starts = find_starts(specm,getmodel,default_xcorr_samples_cannon(),nstarts=1 if known else nstarts,
+                             nvelstarts=0 if 'RV' in uest or nstarts==1 else 4,
+                             metalpoor=not known and nstarts>1,prior=prior,verbose=verbose)
     else:
         starts = [{}]
     # Input estimates replace the cross-correlation values
@@ -3540,7 +3850,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     # This also tweaks the continuum normalization and masks pixels that are very
     #  discrepant from the best-fit model
     lsout, lsmodel, specm = fit_multistart_cannon(specm,models,starts,hotteff=hotteff,hotfehprior=hotfehprior,
-                                                  tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,
+                                                  tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,prior=prior,
                                                   verbose=verbose)
     lspars = lsout['pars'][0]
     lsperror = lsout['parerr'][0]    
@@ -4210,7 +4520,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
 
 def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=False,
         verbose=False,mcmc=False,figfile=None,cornername=None,retpmodels=False,
-        nthreads=None,timestamp=False,notweak=False,tpoly=False,tpolyorder=3):
+        nthreads=None,timestamp=False,notweak=False,tpoly=False,tpolyorder=3,prior=True):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -4254,6 +4564,9 @@ def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=Fa
     tpolyorder : int, optional
          Polynomial order to use for continuum tweaking if tpoly=True.
            Default is 3 (cubic).
+    prior : bool, optional
+         Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
+           fit equally well.  See solution_penalty().  Default is True.
 
     Returns
     -------
@@ -4286,13 +4599,14 @@ def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=Fa
     if payne == False:
         out = fit_cannon(spectrum,models=models,estimates=estimates,verbose=verbose,mcmc=mcmc,
                          figfile=figfile,cornername=cornername,retpmodels=retpmodels,
-                         nthreads=nthreads,notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder)
+                         nthreads=nthreads,notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,
+                         prior=prior)
     # Payne model
     else:
         out = fit_payne(spectrum,model=models,fitparams=fitparams,fixparams=fixparams,
                         estimates=estimates,verbose=verbose,mcmc=mcmc,figfile=figfile,
                         cornername=cornername,nthreads=nthreads,
-                        notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder)
+                        notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,prior=prior)
         
     # Breakdown logger
     if timestamp and verbose:

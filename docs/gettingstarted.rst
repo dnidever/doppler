@@ -12,12 +12,11 @@ The Cannon is machine-learning software generally trained on observed stellar sp
 stellar spectra and use it as a quick spectral emulator/interpolator. The Payne is similar to The Cannon but uses an Artificial Neural Network to
 represent the spectra.  The Payne model included in |Doppler| has 33 labels and was also trained on synthetic spectra.
 
-The RV and stellar parameter fitting are done iteratively.  First, the stellar parameter space is sparsely sampled and the synthetic spectra
-cross-correlated with the observed spectrum.  Then the best-fitting RV is used to shift the spectrum to its rest wavelength scale and the
-Cannon is used to determine the best stellar parameters.  The RV is fit again with this new model and then Cannon is used to update the best
-stellar parameters.  Next, all labels and the RV are fit together with non-linear least squares, and the RV is refined on a fine velocity grid
-with a parabola fit to the chi-squared minimum.  At the end, MCMC (with "emcee") can be run to determine more accurate uncertainties in the
-output parameters.  The procedure is similar but somewhat simplified if The Payne is used.
+First, the stellar parameter space is sparsely sampled and the synthetic spectra are compared with the observed spectrum at all
+velocities.  All labels and the RV are then fit together with non-linear least squares, starting from several of the best samples,
+and the solution that fits best is kept.  The RV is refined on a fine velocity grid with a parabola fit to the chi-squared minimum.
+At the end, MCMC (with "emcee") can be run to determine more accurate uncertainties in the
+output parameters.  The procedure is the same if The Payne is used.
 
 Quickstart
 ==========
@@ -238,6 +237,27 @@ If you are using the ``doppler`` command-line tool, you can use the custom reade
 The name of the reader function has to be the same as the reader filename, e.g. myreader() and myreader.py
 
 
+.. _faintspectra:
+
+Faint spectra
+=============
+
+At a low S/N, noise can make a wrong velocity fit nearly as well as the right one.  Three things help with this:
+
+- All plausible velocities are fitted, not only the best one of the first step.
+- The continuum tweak is reduced where it is not significant, so that it does not remove the features of the star.
+- If several solutions fit equally well, a weak prior prefers common stars (see ``rv.solution_penalty()``).  It adds
+  (RV/300 km/s)\ :sup:`2`, and 9.2 for stars hotter than 10,000 K, to the total chi-squared when solutions are compared.  It does not
+  change the fitted values, and does not matter for bright spectra.  Use ``prior=False`` in ``doppler.fit()`` to turn it off,
+  for example for a sample of faint hot or hypervelocity stars.
+
+In tests with APOGEE spectra with added noise, no velocity was wrong by more than 20 km/s at a S/N of 5 per pixel, and 2% at 3 (5%
+for metal-poor stars).  For simulated low-resolution optical spectra (2000 pixels, R~1200), 2% were wrong at 5 and none at 8.  Real
+spectra also have errors in the sky subtraction and wavelengths: with M2FS, 13% were off by more than 100 km/s at a S/N of 5-9, and
+26% at 3-5.  Such velocities can be wrong by
+hundreds of km/s with small uncertainties, so check them, for example by comparing several exposures.
+
+
 .. _hotstars:
 
 Hot stars
@@ -245,7 +265,7 @@ Hot stars
 
 Hot-star spectra have few metal lines, so [Fe/H] is poorly constrained and in the hot Cannon model it is degenerate with the RV.  Without a
 constraint the least-squares fit sometimes drives [Fe/H] to -1.5 to -2.5 and the RV off by 10-20 km/s.  Therefore ``rv.fit_cannon()`` puts a
-Gaussian prior on [Fe/H] when the initial Teff (from the cross-correlation step) is at or above a threshold.  Two keywords control this:
+Gaussian prior on [Fe/H] when the initial Teff of a fit is at or above a threshold.  Two keywords control this:
 
 - ``hotteff`` (default 8500.0): Teff threshold in K.  Set it to ``np.inf`` to turn the prior off.
 - ``hotfehprior`` (default ``(0.0, 0.3)``): the (mean, sigma) of the [Fe/H] prior.
