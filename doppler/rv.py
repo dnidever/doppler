@@ -1429,39 +1429,56 @@ def fit_xcorrgrid_payne(spec,model=None,samples=None,verbose=False,maxvel=1000.0
     return beststr, bestmodel
 
 
-def select_payne_starts(grid,nstarts=4,maxratio=1.2):
+def select_starts(grid,nstarts=4,maxratio=1.2,metalpoor=False):
     """
     Pick starting points for the least-squares fits from the cross-correlation grid.
 
     Parameters
     ----------
     grid : numpy structured array
-         Results of all samples from fit_xcorrgrid_payne() with returngrid=True.
+         Results of all samples from fit_xcorrgrid_payne() or fit_xcorrgrid_cannon() with
+         returngrid=True.
     nstarts : int, optional
          Largest number of starting points.  Default is 4.
     maxratio : float, optional
          Only use samples with a `chisq` up to this times the lowest one.  Default is 1.2.
+    metalpoor : bool, optional
+         Add the best cool (Teff < 6500 K), metal-poor ([Fe/H] <= -1.5) sample if none was
+         selected, even if there are `nstarts` others.  Default is False.
 
     Returns
     -------
     starts : list of dict
-         Starting values of TEFF, LOGG, FE_H, ALPHA_H and RV, best sample first.
+         Starting values of TEFF, LOGG, FE_H and RV, best sample first.  ALPHA_H is
+         included if the grid has an `alphafe` column.
 
     Notes
     -----
     Samples close in temperature normally end in the same solution, so each new starting
     point has to differ by more than 20% in Teff from the better ones.
     """
-    order = np.argsort(grid['chisq'],kind='stable')
-    best = grid['chisq'][order[0]]
+    def mkstart(row):
+        """Convert a row of the grid to a dictionary of starting values."""
+        start = {'TEFF':float(row['teff']),'LOGG':float(row['logg']),'FE_H':float(row['feh']),
+                 'RV':float(row['vrel'])}
+        if 'alphafe' in grid.dtype.names:
+            start['ALPHA_H'] = float(row['alphafe']+row['feh'])
+        return start
+
+    grid = grid[np.argsort(grid['chisq'],kind='stable')]
+    best = grid['chisq'][0]
     starts = []
-    for row in grid[order]:
+    for row in grid:
         if len(starts)==nstarts or (len(starts)>0 and row['chisq'] > maxratio*best):
             break
         if any(abs(np.log(row['teff']/s['TEFF'])) < 0.2 for s in starts):
             continue
-        starts.append({'TEFF':float(row['teff']),'LOGG':float(row['logg']),'FE_H':float(row['feh']),
-                       'ALPHA_H':float(row['alphafe']+row['feh']),'RV':float(row['vrel'])})
+        starts.append(mkstart(row))
+    # Weak-lined stars can match several hot samples better than the metal-poor ones
+    if metalpoor and not any(s['TEFF'] < 6500 and s['FE_H'] <= -1.5 for s in starts):
+        poor = grid[(grid['teff'] < 6500) & (grid['feh'] <= -1.5) & (grid['chisq'] <= maxratio*best)]
+        if len(poor)>0:
+            starts.append(mkstart(poor[0]))
     return starts
 
 
@@ -1669,8 +1686,147 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
     
     return out, lsmodel
 
-# Relative tolerance of the Payne fits that are only a starting point for another fit
+# Relative tolerance of the fits that are only a starting point for another fit
 ROUGH_TOL = 1e-5
+
+
+def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=False,polyorder=3,
+                   verbose=False):
+    """
+    Least-squares fits from several starting points.  The best solution is kept.
+
+    This is the part that is the same for the Cannon and Payne models.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum to match, normalized.
+    starts : list of dict
+         Initial estimates of the parameters for each fit, with at least TEFF.
+    lsqfit : function
+         Does one least-squares fit.  It is called with the spectrum, a dictionary of
+         initial parameters and the relative tolerance, and returns the output structure
+         and the best-fitting model spectrum.
+    startmodel : function
+         Returns the model spectrum (Spec1D object) for a dictionary of parameters.
+    getpars : function
+         Returns the dictionary of parameters for an output structure of `lsqfit`.
+    tweak : bool, optional
+         Tweak the continuum with the solutions and mask discrepant pixels.  This is
+         True by default.
+    usepoly : bool, optional
+         Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
+    polyorder : int, optional
+         Order of the polynomial.  Default is 3.
+    verbose : bool, optional
+         Verbose output of the various steps.  This is False by default.
+
+    Returns
+    -------
+    out : numpy structured array
+         Output structure of `lsqfit` for the best solution.
+    bmodel : Spec1D object
+         The best-fitting model spectrum.
+    specm : Spec1D object
+         The spectrum that was fitted last, with the tweaked continuum and mask.
+
+    Raises
+    ------
+    RuntimeError
+         If none of the fits converged.
+
+    Notes
+    -----
+    With tweak=True, the solutions are compared after two rounds of tweaking the
+    continuum and fitting again.  Before that, `chisq` mostly measures how well the
+    first continuum happens to match each model, and it often prefers a hot dwarf over
+    the right solution for a metal-poor giant.
+
+    Each starting point is used twice: with the original continuum, and with one that
+    was tweaked with the model of the starting point.  The second one is better for
+    most cool stars, but for hot stars it can remove part of the broad hydrogen lines.
+    So it is only used if its `chisq` is lower by more than 0.1%.
+    """
+    print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging
+
+    # The first fits do not have to be as accurate, because they are refined later
+    roughtol = ROUGH_TOL if tweak else 1e-8
+
+    def refit(cand,tol):
+        """
+        Tweak the continuum with a solution, mask discrepant pixels and fit again.
+
+        Parameters
+        ----------
+        cand : dict
+            The solution, with `out`, `model`, `spec` and `pretweaked`.
+        tol : float
+            Tolerance of the fit.
+
+        Returns
+        -------
+        newcand : dict
+            The new solution.
+        """
+        newspec = tweakcontinuum(cand['spec'],cand['model'],usepoly=usepoly,polyorder=polyorder)
+        newspec = utils.maskdiscrepant(newspec,cand['model'],verbose=verbose)
+        out,bmodel = lsqfit(newspec,getpars(cand['out']),tol)
+        return dict(cand,out=out,model=bmodel,spec=newspec)
+
+    def set_chisq(cands):
+        """
+        Set `chisq` of each solution, using only pixels that are good in all of them.
+
+        Parameters
+        ----------
+        cands : list of dict
+            The solutions.
+        """
+        good = np.all([c['spec'].err < 1e20 for c in cands],axis=0)
+        for c in cands:
+            resid = (c['spec'].flux-c['model'].flux)[good]/c['spec'].err[good]
+            c['chisq'] = np.sqrt(np.mean(resid**2))*(1.001 if c['pretweaked'] else 1.0)
+
+    # First fits
+    cands,error = [],None
+    for start in starts:
+        for pretweaked in ([False,True] if tweak else [False]):
+            if verbose:
+                print('Starting at Teff = %.0f K%s' % (start['TEFF'],
+                                                       ', with tweaked continuum' if pretweaked else ''))
+            startspec = spec
+            if pretweaked:
+                startspec = tweakcontinuum(spec,startmodel(start),usepoly=usepoly,polyorder=polyorder)
+            try:
+                out,bmodel = lsqfit(startspec,start,roughtol)
+                cand = {'out':out,'model':bmodel,'spec':startspec,'pretweaked':pretweaked}
+                cands.append(refit(cand,roughtol) if tweak else cand)
+            except RuntimeError as e:    # curve_fit() did not converge, other starts may
+                error = e
+                if verbose: print('Fit failed: '+str(e))
+    if len(cands)==0:
+        raise RuntimeError('No least squares fit converged') from error
+    set_chisq(cands)
+
+    # Second round for the solutions that can still win
+    if tweak:
+        lowest = min(c['chisq'] for c in cands)
+        newcands = []
+        for cand in [c for c in cands if c['chisq'] <= 1.05*lowest]:
+            try:
+                newcands.append(refit(cand,1e-8))
+            except RuntimeError as e:
+                if verbose: print('Fit failed: '+str(e))
+        if len(newcands)>0:
+            cands = newcands
+            set_chisq(cands)
+
+    best = min(cands,key=lambda c: c['chisq'])
+    if verbose and len(cands)>1:
+        pars = getpars(best['out'])
+        print('Best of %d solutions:' % len(cands))
+        printpars(list(pars.values()),names=list(pars.keys()))
+    return best['out'],best['model'],best['spec']
 
 
 def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=True,
@@ -1720,15 +1876,7 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
 
     Notes
     -----
-    With tweak=True, the solutions are compared after two rounds of tweaking the
-    continuum and fitting again.  Before that, `chisq` mostly measures how well the
-    first continuum happens to match each model, and it often prefers a hot dwarf over
-    the right solution for a metal-poor giant.
-
-    Each starting point is used twice: with the original continuum, and with one that
-    was tweaked with the model of the starting point.  The second one is better for
-    most cool stars, but for hot stars it can remove part of the broad hydrogen lines.
-    So it is only used if its `chisq` is lower by more than 0.1%.
+    See fit_multistart() for how the best solution is chosen.
 
     Example
     -------
@@ -1739,89 +1887,15 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
                                                                {'TEFF':9000,'LOGG':4.0,'FE_H':0.0,'RV':12.0}])
 
     """
-    print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging
+    def lsqfit(fitspec,initpar,tol):
+        """Run fit_lsq_payne().  See fit_multistart()."""
+        return fit_lsq_payne(fitspec,model,initpar=initpar,fitparams=fitparams,
+                             fixparams=fixparams,verbose=verbose,tol=tol)
 
-    # The first fits do not have to be as accurate, because they are refined later
-    roughtol = ROUGH_TOL if tweak else 1e-8
-
-    def refit(cand,tol):
-        """
-        Tweak the continuum with a solution, mask discrepant pixels and fit again.
-
-        Parameters
-        ----------
-        cand : dict
-            The solution, with `out`, `model`, `spec` and `pretweaked`.
-        tol : float
-            Tolerance of the fit.
-
-        Returns
-        -------
-        newcand : dict
-            The new solution.
-        """
-        newspec = tweakcontinuum(cand['spec'],cand['model'],usepoly=usepoly,polyorder=polyorder)
-        newspec = utils.maskdiscrepant(newspec,cand['model'],verbose=verbose)
-        initpar = dict(zip(cand['out']['labels'][0],cand['out']['pars'][0]))
-        out,bmodel = fit_lsq_payne(newspec,model,initpar=initpar,fitparams=fitparams,
-                                   fixparams=fixparams,verbose=verbose,tol=tol)
-        return dict(cand,out=out,model=bmodel,spec=newspec)
-
-    def set_chisq(cands):
-        """
-        Set `chisq` of each solution, using only pixels that are good in all of them.
-
-        Parameters
-        ----------
-        cands : list of dict
-            The solutions.
-        """
-        good = np.all([c['spec'].err < 1e20 for c in cands],axis=0)
-        for c in cands:
-            resid = (c['spec'].flux-c['model'].flux)[good]/c['spec'].err[good]
-            c['chisq'] = np.sqrt(np.mean(resid**2))*(1.001 if c['pretweaked'] else 1.0)
-
-    # First fits
-    cands,error = [],None
-    for start in starts:
-        for pretweaked in ([False,True] if tweak else [False]):
-            if verbose:
-                print('Starting at Teff = %.0f K%s' % ((start | fixparams)['TEFF'],
-                                                       ', with tweaked continuum' if pretweaked else ''))
-            startspec = spec
-            if pretweaked:
-                startmodel = model(model.mklabels(start | fixparams))
-                startspec = tweakcontinuum(spec,startmodel,usepoly=usepoly,polyorder=polyorder)
-            try:
-                out,bmodel = fit_lsq_payne(startspec,model,initpar=start,fitparams=fitparams,
-                                           fixparams=fixparams,verbose=verbose,tol=roughtol)
-                cand = {'out':out,'model':bmodel,'spec':startspec,'pretweaked':pretweaked}
-                cands.append(refit(cand,roughtol) if tweak else cand)
-            except RuntimeError as e:    # curve_fit() did not converge, other starts may
-                error = e
-                if verbose: print('Fit failed: '+str(e))
-    if len(cands)==0:
-        raise RuntimeError('No least squares fit converged') from error
-    set_chisq(cands)
-
-    # Second round for the solutions that can still win
-    if tweak:
-        lowest = min(c['chisq'] for c in cands)
-        newcands = []
-        for cand in [c for c in cands if c['chisq'] <= 1.05*lowest]:
-            try:
-                newcands.append(refit(cand,1e-8))
-            except RuntimeError as e:
-                if verbose: print('Fit failed: '+str(e))
-        if len(newcands)>0:
-            cands = newcands
-            set_chisq(cands)
-
-    best = min(cands,key=lambda c: c['chisq'])
-    if verbose and len(cands)>1:
-        print('Best of %d solutions:' % len(cands))
-        printpars(best['out']['pars'][0],names=list(best['out']['labels'][0]))
-    return best['out'],best['model'],best['spec']
+    return fit_multistart(spec,[start | fixparams for start in starts],lsqfit,
+                          startmodel=lambda pars: model(model.mklabels(pars)),
+                          getpars=lambda out: dict(zip(out['labels'][0],out['pars'][0])),
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,verbose=verbose)
 
 
 def mcmc_delta_payne(labels):
@@ -2110,7 +2184,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         _, _, grid = fit_xcorrgrid_payne(specm,model,verbose=verbose,maxvel=1000.0,returngrid=True)
         # Only one start if the temperature is known
         known = 'TEFF' in fixparams or (estimates is not None and 'TEFF' in ukeys)
-        starts = select_payne_starts(grid,nstarts=1 if known else nstarts)
+        starts = select_starts(grid,nstarts=1 if known else nstarts)
     else:
         starts = [{'TEFF':uest['TEFF'],'LOGG':uest['LOGG'],'FE_H':uest['FE_H'],
                    'ALPHA_H':uest['FE_H'],'RV':uest['RV']}]
@@ -2900,7 +2974,7 @@ def default_xcorr_samples_cannon():
     return samples
 
 
-def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000.0):
+def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000.0,returngrid=False):
     """
     Fit spectrum using cross-correlation with models sampled in the parameter space.
     
@@ -2917,6 +2991,8 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
          Verbose output of the various steps.  This is False by default.
     maxvel : float, optional
          The maximum velocity to probe in the cross-correlation.  The default is 1000 km/s.
+    returngrid : bool, optional
+         Also return the results of all samples.  This is False by default.
 
     Returns
     -------
@@ -2924,6 +3000,9 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
          The output structured array of the final derived RVs, stellar parameters and errors.
     bmodel : Spec1D object
          The best-fitting Cannon model spectrum (as Spec1D object).
+    grid : numpy structured array
+         The results of all samples, only if returngrid=True.  `chisq` is infinite for
+         samples outside of the model ranges.
 
     Example
     -------
@@ -2996,10 +3075,12 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
         print('Initial RV fit:')
         printpars([beststr['teff'],beststr['logg'],beststr['feh'],beststr['vrel']],[None,None,None,beststr['vrelerr']])
 
+    if returngrid:
+        return beststr, bestmodel, outstr
     return beststr, bestmodel
 
 
-def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
+def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol=1e-8):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -3017,6 +3098,8 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
          where [Fe/H] is poorly constrained and degenerate with the RV.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    tol : float, optional
+         Relative tolerance at which the fit stops.  Default is 1e-8.
 
     Returns
     -------
@@ -3117,7 +3200,8 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
     # The scipy default (~1e-8) is below the precision of the model fluxes and
     # gives noisy derivatives that make the fit stall.
     lspars, lscov = curve_fit(spec_interp, xdata, ydata, sigma=sigma,
-                              p0=initpar, bounds=bounds, diff_step=1e-4)
+                              p0=initpar, bounds=bounds, diff_step=1e-4,
+                              ftol=tol, xtol=tol, gtol=1e-8)
     # If it hits a boundary then the solution won't change much compared to initpar
     # setting absolute_sigma=True gives crazy low lsperror values
     lsperror = np.sqrt(np.diag(lscov))
@@ -3138,6 +3222,81 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False):
     out['chisq'] = lschisq
     
     return out, lsmodel
+
+
+def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3),tweak=True,
+                          usepoly=False,polyorder=3,verbose=False):
+    """
+    Least-squares Cannon fits from several starting points.  The best solution is kept.
+
+    Weak-lined, metal-poor stars can look like hot stars at a low S/N, so a single fit can
+    end in a local minimum with a wrong temperature and RV.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum to match, normalized.
+    models : DopplerCannonModelSet
+         Cannon models, prepared for this spectrum.
+    starts : list of dict
+         Initial estimates of TEFF, LOGG, FE_H and RV for each fit.
+    hotteff : float, optional
+         Fits that start at or above this Teff (K) get a Gaussian prior on [Fe/H].
+         Default is 8500 K.
+    hotfehprior : tuple, optional
+         The (mean, sigma) of the hot-star [Fe/H] prior.  Default is (0.0, 0.3).
+    tweak : bool, optional
+         Tweak the continuum with the solutions and mask discrepant pixels.  This is
+         True by default.
+    usepoly : bool, optional
+         Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
+    polyorder : int, optional
+         Order of the polynomial.  Default is 3.
+    verbose : bool, optional
+         Verbose output of the various steps.  This is False by default.
+
+    Returns
+    -------
+    out : numpy structured array
+         Output of fit_lsq_cannon() for the best solution.
+    bmodel : Spec1D object
+         The best-fitting Cannon model spectrum.
+    specm : Spec1D object
+         The spectrum that was fitted last, with the tweaked continuum and mask.
+
+    Raises
+    ------
+    RuntimeError
+         If none of the fits converged.
+
+    Notes
+    -----
+    See fit_multistart() for how the best solution is chosen.  The prior is not part of
+    the `chisq` that is compared.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         out, bmodel, specm = fit_multistart_cannon(spec,models,[{'TEFF':5000,'LOGG':2.5,'FE_H':-2.0,'RV':10.0},
+                                                                 {'TEFF':9000,'LOGG':4.0,'FE_H':0.0,'RV':12.0}])
+
+    """
+    names = ['TEFF','LOGG','FE_H','RV']
+
+    def lsqfit(fitspec,initpar,tol):
+        """Run fit_lsq_cannon(), with the [Fe/H] prior for hot stars.  See fit_multistart()."""
+        # Hot stars: few metal lines, so [Fe/H] is degenerate with the RV.
+        #  Use a Gaussian prior on [Fe/H] (young disk population).
+        fehprior = hotfehprior if initpar['TEFF'] >= hotteff else None
+        return fit_lsq_cannon(fitspec,models,initpar=[initpar[n] for n in names],
+                              fehprior=fehprior,verbose=verbose,tol=tol)
+
+    return fit_multistart(spec,starts,lsqfit,
+                          startmodel=lambda p: models(teff=p['TEFF'],logg=p['LOGG'],feh=p['FE_H'],rv=p['RV']),
+                          getpars=lambda out: dict(zip(names,out['pars'][0])),
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,verbose=verbose)
 
 
 def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verbose=False):
@@ -3249,7 +3408,7 @@ def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verb
 
 def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figfile=None,
                cornername=None,retpmodels=False,nthreads=None,notweak=False,tpoly=False,
-               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3)):
+               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3),nstarts=4):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -3291,6 +3450,10 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     tpolyorder : int, optional
          Polynomial order to use for continuum tweaking if tpoly=True.
            Default is 3 (cubic).
+    nstarts : int, optional
+         Largest number of starting points for the least-squares fit, taken from the
+           cross-correlation with models of different temperatures.  Default is 4.
+           One more, for a metal-poor star, is added if needed.
 
     Returns
     -------
@@ -3302,6 +3465,11 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
          The observed spectrum with discrepant and outlier pixels masked.
     pmodels : DopplerCannonModelSet
          The prepared Doppler Cannon models, only if retpmodels=True.
+
+    Raises
+    ------
+    ValueError
+         If the Cannon models do not cover the initial estimates.
 
     Example
     -------
@@ -3348,118 +3516,36 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
 
     # Step 3: Get initial RV using cross-correlation with rough sampling of Teff/logg parameter space
     #------------------------------------------------------------------------------------------------
-    doxcorr,beststr = True,None
-    if estimates is not None:
-        uest = {k.upper():estimates[k] for k in estimates.keys()}
-        ukeys = uest.keys()
-        if 'TEFF' in ukeys and 'LOGG' in ukeys and 'FE_H' in ukeys and 'RV' in ukeys:
-            doxcorr = False
-    if doxcorr:
-        beststr, xmodel = fit_xcorrgrid_cannon(specm,models,verbose=verbose,maxvel=1000.0)  
-    # Replace values with estimates
+    doxcorr,uest = True,{}
     if estimates is not None:
         if verbose: print('Using input estimates: '+str(estimates))
-        if beststr is None:
-            beststr = {'teff':uest['TEFF'],'logg':uest['LOGG'],'feh':uest['FE_H'],'vrel':uest['RV']}
-        else:
-            for k in ['TEFF','LOGG','FE_H','RV']:
-                if k in ukeys:
-                    if k=='FE_H':
-                        beststr['feh'] = uest[k]
-                    else:
-                        beststr[k.lower()] = uest[k]
-    
-    # Step 4: Get better Cannon stellar parameters using initial RV
-    #--------------------------------------------------------------
-    # put observed spectrum on rest wavelength scale
-    # get cannon model for "best" teff/logg/feh values
-    # run cannon.test() on the spectrum and variances
-    # just shift the observed wavelengths to rest, do NOT interpolate the spectrum
-    #restwave = obs.wave*(1-beststr['vrel']/cspeed)
-    restwave = specm.wave*(1-beststr['vrel']/cspeed)    
-    bestmodel = models.get_best_model([beststr['teff'],beststr['logg'],beststr['feh']])
-    bestmodelinterp = bestmodel.interp(restwave)
-    labels0, cov0, meta0 = bestmodelinterp.test(specm)
-    
-    # Make sure the labels are within the ranges
-    labels0 = labels0.flatten()
-    for i in range(3): labels0[i]=dln.limit(labels0[i],bestmodelinterp.ranges[i,0],bestmodelinterp.ranges[i,1])
-    bestmodelspec0 = bestmodelinterp(labels0)
-    if verbose is True:
-        print('Initial Cannon stellar parameters using initial RV')
-        printpars(labels0) 
+        uest = {k.upper():estimates[k] for k in estimates.keys() if k.upper() in ['TEFF','LOGG','FE_H','RV']}
+        doxcorr = len(uest)<4
+    if doxcorr:
+        _, _, grid = fit_xcorrgrid_cannon(specm,models,verbose=verbose,maxvel=1000.0,returngrid=True)
+        # Only one start if the temperature is known
+        known = 'TEFF' in uest
+        starts = select_starts(grid,nstarts=1 if known else nstarts,metalpoor=not known and nstarts>1)
+    else:
+        starts = [{}]
+    # Input estimates replace the cross-correlation values
+    for start in starts:
+        start.update(uest)
+        if models.get_best_model([start['TEFF'],start['LOGG'],start['FE_H']]) is None:
+            raise ValueError('The Cannon models do not cover the initial estimates '
+                             'Teff=%.0f, logg=%.2f, [Fe/H]=%.2f' % (start['TEFF'],start['LOGG'],start['FE_H']))
 
-    # Tweak the continuum normalization
-    if notweak is False:
-        specm = tweakcontinuum(specm,bestmodelspec0,usepoly=tpoly,polyorder=tpolyorder)        
-        # Mask out very discrepant pixels when compared to the best-fit model
-        specm = utils.maskdiscrepant(specm,bestmodelspec0,verbose=verbose)  
-    
-    # Refit the Cannon
-    labels, cov, meta = bestmodelinterp.test(specm)
-    # Make sure the labels are within the ranges
-    labels = labels.flatten()
-    for i in range(3): labels[i]=dln.limit(labels[i],bestmodelinterp.ranges[i,0],bestmodelinterp.ranges[i,1])
-    bestmodelspec = bestmodelinterp(labels)
-    if verbose is True:
-        print('Initial Cannon stellar parameters using initial RV and Tweaking the normalization')
-        printpars(labels)
-    
-    # Step 5: Improved RV using better Cannon template
-    #-------------------------------------------------
-    wavelog = utils.make_logwave_scale(specm.wave,vel=0.0)  # get new wavelength solution
-    obs = specm.interp(wavelog)
-    m = models.get_best_model(labels).interp(wavelog)(labels,rv=0)
-    dwlog = np.median(dln.slope(np.log10(wavelog)))
-    # vrel = ( 10**(xshift*dwlog)-1 )*cspeed
-    maxlag = int(np.ceil(np.log10(1+1000.0/cspeed)/dwlog))
-    maxlag = np.maximum(maxlag,50)
-    outstr2 = specxcorr(m.wave,m.flux,obs.flux,obs.err,maxlag)
-    outdtype = np.dtype([('xshift',np.float32),('vrel',np.float32),('vrelerr',np.float32),('ccpeak',np.float32),('ccpfwhm',np.float32),
-                         ('chisq',np.float32),('teff',np.float32),('logg',np.float32),('feh',np.float32)])
-    beststr2= np.zeros(1,dtype=outdtype)
-    for n in ['xshift','vrel','vrelerr','ccpeak','ccpfwhm','chisq']: beststr2[n] = outstr2[n]
-    beststr2['teff'] = labels[0]
-    beststr2['logg'] = labels[1]
-    beststr2['feh'] = labels[2]
-
-    
-    # Step 6: Improved Cannon stellar parameters
-    #-------------------------------------------
-    restwave = specm.wave*(1-beststr2['vrel'][0]/cspeed)    
-    bestmodel = models.get_best_model([beststr2['teff'],beststr2['logg'],beststr2['feh']])
-    bestmodelinterp = bestmodel.interp(restwave)
-    labels2, cov2, meta2 = bestmodelinterp.test(specm)
-    # Make sure the labels are within the ranges
-    labels2 = labels2.flatten()
-    for i in range(3): labels2[i]=dln.limit(labels2[i],bestmodelinterp.ranges[i,0],bestmodelinterp.ranges[i,1])
-    bestmodelspec2 = bestmodelinterp(labels2)
-    if verbose is True:
-        print('Improved RV and Cannon stellar parameters:')
-        printpars(np.concatenate((labels2,beststr2['vrel'])),[None,None,None,beststr2['vrelerr']])
-    
-    # Step 7: Least Squares fitting with forward modeling
+    # Step 4: Least Squares fitting with forward modeling
     #----------------------------------------------------
-    # Get best model so far
-    m = models(teff=beststr2['teff'],logg=beststr2['logg'],feh=beststr2['feh'],rv=beststr2['vrel'])
-    # Tweak the continuum
-    if notweak is False:
-        specm = tweakcontinuum(specm,m,usepoly=tpoly,polyorder=tpolyorder)
-
-    # Get initial estimates
-    initpar = [beststr2['teff'],beststr2['logg'],beststr2['feh'],beststr2['vrel']]
-    initpar = np.array(initpar).flatten()
-    # Hot stars: few metal lines, so [Fe/H] is degenerate with the RV.
-    #  Use a Gaussian prior on [Fe/H] (young disk population).
-    fehprior = None
-    if initpar[0] >= hotteff:
-        fehprior = hotfehprior
-        if verbose: print('Hot star: using [Fe/H] prior of %.2f +/- %.2f' % tuple(fehprior))
-    lsout, lsmodel = fit_lsq_cannon(specm,models,initpar=initpar,fehprior=fehprior,verbose=verbose)
+    # This also tweaks the continuum normalization and masks pixels that are very
+    #  discrepant from the best-fit model
+    lsout, lsmodel, specm = fit_multistart_cannon(specm,models,starts,hotteff=hotteff,hotfehprior=hotfehprior,
+                                                  tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,
+                                                  verbose=verbose)
     lspars = lsout['pars'][0]
     lsperror = lsout['parerr'][0]    
     
-    # Step 8: Run fine grid in RV, forward modeling
+    # Step 5: Run fine grid in RV, forward modeling
     #----------------------------------------------
     # Grid centered on the least-squares RV, width set by the RV uncertainty
     # (previously by the RV value itself), and the minimum found with a
@@ -3498,7 +3584,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     fchisq = finechisq
     fmodel = models(teff=lspars[0],logg=lspars[1],feh=lspars[2],rv=finerv)                            
     
-    # Step 9: MCMC
+    # Step 6: MCMC
     #--------------
     if (mcmc is True) | (cornername is not None):
         mcout, mcmodel = fit_mcmc_cannon(specm,models,fpars,verbose=verbose,cornername=cornername)

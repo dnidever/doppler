@@ -213,10 +213,10 @@ def test_select_starts():
     rows = [(1.05, 9.0, 5000, 4.6, -0.5, 0.0), (1.00, 7.0, 4800, 2.0, -0.5, 0.3), (1.10, -80.0, 10000, 4.0, 0.0, 0.0),
             (1.15, 60.0, 25000, 4.0, 0.0, 0.0), (1.90, 0.0, 3500, 4.8, 0.0, 0.0)]
     grid = np.array(rows, dtype=[(n, float) for n in ['chisq', 'vrel', 'teff', 'logg', 'feh', 'alphafe']])
-    starts = rv.select_payne_starts(grid, nstarts=4, maxratio=1.5)
+    starts = rv.select_starts(grid, nstarts=4, maxratio=1.5)
     assert [s['TEFF'] for s in starts] == [4800, 10000, 25000]
     assert starts[0] == {'TEFF': 4800, 'LOGG': 2.0, 'FE_H': -0.5, 'ALPHA_H': -0.2, 'RV': 7.0}
-    assert len(rv.select_payne_starts(grid, nstarts=2, maxratio=1.5)) == 2
+    assert len(rv.select_starts(grid, nstarts=2, maxratio=1.5)) == 2
 
 
 def test_grid_has_all_kinds_of_stars():
