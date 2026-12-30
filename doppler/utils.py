@@ -16,6 +16,7 @@ import warnings
 import gdown
 from scipy import sparse
 from scipy.interpolate import interp1d, CubicSpline
+from scipy.ndimage import median_filter
 from dlnpyutils import utils as dln
 import matplotlib.pyplot as plt
 try:
@@ -817,9 +818,11 @@ def specprep(spec):
             spec.err[bd[0]] = 1e30
             spec.mask[bd[0]] = True
 
-    # Mask bad pixels
+    # Mask bad pixels: no flux, very large errors, or significantly negative
+    #  Pixels that are negative because of noise are kept.  Without them, the average flux
+    #  of a faint spectrum would be too high.
     snr = spec.flux/spec.err
-    bdpix = (snr < 1e-10)
+    bdpix = (np.abs(snr) < 1e-10) | (snr < -5)
     if np.sum(bdpix)>0:
         if spec.mask is None:
             spec.mask = np.zeros(spec.shape,bool)            
@@ -850,7 +853,7 @@ def specprep(spec):
 
 def maskoutliers(spec,nsig=5,verbose=False):
     """
-    Mask large positive outliers and negative flux pixels in the spectrum.
+    Mask large positive outliers and significantly negative pixels in the spectrum.
 
     Parameters
     ----------
@@ -899,7 +902,14 @@ def maskoutliers(spec,nsig=5,verbose=False):
         # Perform sigma clipping out large positive outliers
         coef = dln.poly_fit(x[gpix],y[gpix],2,robust=True)
         sig = dln.mad(y[gpix]-dln.poly(x[gpix],coef))
-        bd1,nbd = dln.where( ((y[gpix]-dln.poly(x[gpix],coef)) > nsig*sig) | (y[gpix]<0))
+        # The noise can vary along the spectrum, so also use the uncertainties.  They are
+        #  smoothed, so that residuals of sky lines, with large uncertainties, are still found.
+        smerr = median_filter(err[gpix,o],size=min(151,len(gpix)),mode='nearest')
+        noise = np.maximum(sig,smerr/np.abs(medy))
+        resid = y[gpix]-dln.poly(x[gpix],coef)
+        # Negative pixels are only bad if they are also significantly below the continuum.
+        #  In a faint spectrum they are normal, and masking them would bias the flux.
+        bd1,nbd = dln.where( (resid > nsig*noise) | ((y[gpix]<0) & (resid < -nsig*noise)) )
         if nbd>0:
             bd = gpix[bd1]
         totnbd += nbd

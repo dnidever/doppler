@@ -36,6 +36,9 @@ What the tests cover
 ``test_rv_unit.py``, ``test_vturb.py``
     Parts of the fitting code, regression tests of fixed bugs, and the default microturbulence of the Payne model.
 
+``test_low_snr.py``
+    The velocity search, continuum tweak and masking for faint spectra.
+
 ``test_payne_fit.py``
     Full Payne fits with a small synthetic network: all of the options, joint fits and MCMC.
 
