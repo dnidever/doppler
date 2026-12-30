@@ -98,3 +98,75 @@ def test_cannon_mcmc(apvisit, prepared_models):
     assert out['pars'][0] == pytest.approx([4700, 2.3, -0.4, 20.0], abs=100)
     assert out['pars'][0][3] == pytest.approx(20.0, abs=0.5)
     assert np.all(out['parerr'][0] > 0)
+
+
+def make_grid(rows):
+    """
+    Make a cross-correlation grid like the one of fit_xcorrgrid_cannon().
+
+    Parameters
+    ----------
+    rows : list of tuple
+        Teff (K), logg, [Fe/H], velocity (km/s) and chisq of each sample.
+
+    Returns
+    -------
+    grid : numpy structured array
+        The grid.
+    """
+    return np.array(rows, dtype=[(n, float) for n in ['teff', 'logg', 'feh', 'vrel', 'chisq']])
+
+
+def test_select_starts_adds_a_metal_poor_star():
+    """Hot samples do not crowd out the metal-poor one, and bad samples are never used."""
+    rows = [(9000, 4, 0, -130, 1.52), (12000, 4, 0, -130, 1.57), (7000, 4.2, -0.5, -130, 1.60),
+            (15000, 4, 0, -115, 1.65), (4300, 1, -2, -129, 1.66), (4700, 2, -2, -130, 1.75)]
+    grid = make_grid(rows)
+    assert [s['TEFF'] for s in rv.select_starts(grid)] == [9000, 12000, 7000, 15000]
+    starts = rv.select_starts(grid, metalpoor=True)
+    assert [s['TEFF'] for s in starts] == [9000, 12000, 7000, 15000, 4300]
+    assert starts[-1] == {'TEFF': 4300, 'LOGG': 1, 'FE_H': -2, 'RV': -129}
+    # Not added twice, and not if it is much worse than the best sample
+    assert len(rv.select_starts(make_grid(rows[4:]), metalpoor=True)) == 1
+    assert len(rv.select_starts(grid, maxratio=1.09, metalpoor=True)) == 4
+    # Samples outside of the models have an infinite chisq
+    grid['chisq'][4:] = np.inf
+    assert len(rv.select_starts(grid, metalpoor=True)) == 4
+
+
+def test_xcorrgrid_cannon_returns_the_grid(apvisit, prepared_models):
+    """The grid has all samples, and its lowest chisq is the best one."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        best, _, grid = rv.fit_xcorrgrid_cannon(apvisit, prepared_models, returngrid=True)
+    assert len(grid) == len(rv.default_xcorr_samples_cannon())
+    assert best['chisq'] == grid['chisq'].min()
+
+
+def test_multistart_cannon_leaves_a_wrong_hot_solution(apvisit, prepared_models):
+    """A metal-poor giant is recovered when the best-ranked start is a hot star."""
+    s = make_injected(apvisit, prepared_models, 4600.0, 1.5, -2.0, 20.0, 40, 11)
+    hot = {'TEFF': 9000.0, 'LOGG': 4.0, 'FE_H': 0.0, 'RV': 20.0}
+    cool = {'TEFF': 4300.0, 'LOGG': 1.0, 'FE_H': -2.0, 'RV': 20.0}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        models = cannon.models.copy()
+        models.prepare(s)
+        single = rv.fit_multistart_cannon(s, models, [hot])[0]
+        both = rv.fit_multistart_cannon(s, models, [hot, cool])[0]
+    assert single['pars'][0][0] > 6000
+    assert both['pars'][0][0] == pytest.approx(4600, abs=150)
+    assert both['pars'][0][2] == pytest.approx(-2.0, abs=0.2)
+    assert both['pars'][0][3] == pytest.approx(20.0, abs=1.0)
+
+
+def test_cannon_estimates(apvisit, prepared_models):
+    """All estimates skip the cross-correlation, and impossible ones are refused."""
+    s = make_injected(apvisit, prepared_models, 4700.0, 2.3, -0.4, 20.0, 60, 4)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        est = {'teff': 4800, 'logg': 2.5, 'fe_h': -0.3, 'rv': 19.0}
+        out = rv.fit_cannon(s, estimates=est)[0]
+        assert out['vrel'][0] == pytest.approx(20.0, abs=0.15)
+        with pytest.raises(ValueError, match='do not cover'):
+            rv.fit_cannon(s, estimates=dict(est, teff=90000))
