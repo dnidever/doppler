@@ -42,6 +42,16 @@ VTURB_HOT = 2.0     # microturbulence of stars hotter than 8000 K (km/s)
 print = utils.getprintfunc() 
 
     
+# Elements that ALPHA_H stands for
+ALPHA_ELEMENTS = ['O_H','MG_H','SI_H','S_H','CA_H','TI_H']
+
+# Label ranges that the distributed networks were trained on.  They are the default
+# bounds of the fits, for models that do not supply their own (DopplerPayneModel.limits)
+LABEL_LIMITS = {'TEFF':(3007.0,50000.0),'LOGG':(0.0,5.33),'VTURB':(0.0,3.0),'FE_H':(-2.5,1.25),
+                'ALPHA_H':(-2.94,1.49),'RV':(-1000.0,1000.0)}
+ELEMENT_LIMITS = (-2.94,1.49)    # all other [X/H]
+
+
 def leaky_relu(z):
     '''
     This is the activation function used by default in all our neural networks.
@@ -582,7 +592,7 @@ def mkinitlabels(labels):
     return initpars
 
 
-def mkbounds(labels,initpars=None):
+def mkbounds(labels,initpars=None,limits=None):
     """
     Make upper and lower bounds for Payne labels.
 
@@ -591,53 +601,51 @@ def mkbounds(labels,initpars=None):
     labels : list
         List of parameter names.
     initpars : numpy array, optional
-        Input list of initial label guesses.  Optional
+        Input list of initial label guesses.  Only used for VSINI and VMACRO.
+        Default is to use mkinitlabels().
+    limits : dict, optional
+        Lower and upper limit of each label, normally the range that the network was
+        trained on, see DopplerPayneModel.limits.  LABEL_LIMITS is used for labels
+        that are not in it.
 
     Returns
     -------
     bounds : tuple
        Two-element tuple of lower and upper boundaries for the input labels.
 
+    Notes
+    -----
+    Teff, logg, microturbulence and abundances can take any value that the network was
+    trained on.  Narrower bounds around the initial guess would trap a fit that starts
+    at a wrong temperature, and [X/H] of metal-poor stars.
+
     Example
     -------
     .. code-block:: python
 
-         bounds = mkbounds(labels,initpars)
+         bounds = mkbounds(labels,initpars,model.limits)
 
     """
 
     if initpars is None:
         initpars = mkinitlabels(labels)
+    limits = LABEL_LIMITS | (limits or {})
     nlabels = len(labels)
     lbounds = np.zeros(nlabels,np.float64)
     ubounds = np.zeros(nlabels,np.float64)
 
-    # Initial guesses and bounds for the fitted parameters
     for i,par in enumerate(labels):
-        if par.upper()=='TEFF':
-            lbounds[i] = np.maximum(initpars[i]-2000,3000)
-            ubounds[i] = initpars[i]+2000
-        if par.upper()=='LOGG':
-            lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = np.minimum(initpars[i]+2,5)
-        if par.upper()=='VMICRO' or par.upper()=='VTURB':
-            lbounds[i] = np.maximum(initpars[i]-2,0)
-            ubounds[i] = np.minimum(initpars[i]+2,VTURB_MAX)
-        if par.upper().endswith('_H'):
-            lbounds[i] = np.maximum(initpars[i]-0.75,-2.5)
-            ubounds[i] = np.minimum(initpars[i]+0.75,0.5)
-        if par.upper()=='FE_H':
-            lbounds[i] = -2.5
-            ubounds[i] = 0.5
-        if par.upper()=='VSINI' or par.upper()=='VROT':
+        name = {'VMICRO':'VTURB','VROT':'VSINI'}.get(par.upper(),par.upper())
+        if name=='VSINI':
             lbounds[i] = np.maximum(initpars[i]-20,0)
             ubounds[i] = initpars[i]+50
-        if par.upper()=='VMACRO':
+        elif name=='VMACRO':
             lbounds[i] = np.maximum(initpars[i]-2,0)
             ubounds[i] = initpars[i]+2
-        if par.upper()=='RV':
-            lbounds[i] = -1000.0
-            ubounds[i] = 1000.0
+        elif name in limits:
+            lbounds[i],ubounds[i] = limits[name]
+        elif name.endswith('_H'):
+            lbounds[i],ubounds[i] = ELEMENT_LIMITS
             
     bounds = (lbounds,ubounds)
     
@@ -1342,6 +1350,28 @@ class DopplerPayneModel(object):
         return labels
                 
     @property
+    def limits(self):
+        """
+        Range of each label that the networks were trained on.
+
+        Returns
+        -------
+        limits : dict
+            Lower and upper limit of each label of the network, and of ALPHA_H.  It is
+            the range that all networks have in common.
+        """
+        networks = self._data._data if isinstance(self._data,PayneModelSet) else [self._data]
+        lower = np.max([net._coeffs[6] for net in networks],axis=0)
+        upper = np.min([net._coeffs[7] for net in networks],axis=0)
+        limits = {str(name).upper():(float(lo),float(hi))
+                  for name,lo,hi in zip(self._data.labels,lower,upper)}
+        # All of the alpha elements must stay within their limits
+        alpha = [limits[a] for a in ALPHA_ELEMENTS if a in limits]
+        if len(alpha)>0:
+            limits.setdefault('ALPHA_H',(max(a[0] for a in alpha),min(a[1] for a in alpha)))
+        return limits
+
+    @property
     def dispersion(self):
         """ Wavelength array."""
         return self._dispersion
@@ -1880,7 +1910,7 @@ class PayneSpecFitter(VturbMixin):
              bounds = spfitter.mkbounds(labels,initpars)
 
         """
-        return mkbounds(labels,initpars=initpars)
+        return mkbounds(labels,initpars=initpars,limits=self._paynemodel.limits)
 
     def getstep(self,name,val=None,relstep=0.02):
         """
@@ -2400,7 +2430,7 @@ class PayneMultiSpecFitter(VturbMixin):
              bounds = spfitter.mkbounds(labels,initpars)
 
         """        
-        return mkbounds(labels,initpars=initpars)
+        return mkbounds(labels,initpars=initpars,limits=self._modlist[0].limits)
 
     def getstep(self,name,val=None,relstep=0.02):
         """

@@ -1,6 +1,6 @@
 # Science validation
 
-These scripts check doppler against real stars and injected spectra. They take about 15 core-hours, so run them on a
+These scripts check doppler against real stars and injected spectra. They take about 20 core-hours, so run them on a
 cluster, before a release or after a change of the fitting code. The quick tests are in `doppler/tests`.
 
 | Task | Fits | What it checks |

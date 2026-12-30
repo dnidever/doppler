@@ -97,7 +97,8 @@ Using a Payne Model
 -------------------
 
 By default, |Doppler| uses a Cannon model fitting ``Teff, logg, [Fe/H] and RV``.  To use a Payne model instead,
-just set the ``--payne`` parameter.
+just set the ``--payne`` parameter.  The output below is from an earlier version: the current one
+uses a different grid and fits from several starting points.
 
 .. code-block:: bash
 		

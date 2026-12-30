@@ -185,8 +185,8 @@ def inject(models, payne, info):
     else:
         flux = mod(teff=teff, logg=logg, feh=feh, rv=vrel).flux
     spec.flux = flux+rng.standard_normal(flux.shape)/snr
-    spec.err = np.ones(flux.shape)/snr
-    spec.mask = np.zeros(flux.shape, bool)
+    # The models have no flux in the masked pixels of the template, so these stay masked
+    spec.err = np.where(spec.mask, 1e30, 1/snr)
     spec.normalized = True
     spec._cont = np.ones(flux.shape)
     return spec, {'true_teff': teff, 'true_logg': logg, 'true_feh': feh, 'true_vrel': vrel, 'snr': snr}

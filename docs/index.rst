@@ -62,8 +62,11 @@ The default, multi-step approach using the Cannon is:
 The approach with the Payne is:
 
 1. Get initial RV using cross-correlation with rough sampling of Teff/logg/[Fe/H]/[alpha/Fe] parameter space.
-2. Least-squares fitting of all desired Payne labels and RV, using best-fit of previous step as initial guess.
-3. Tweak the continuum, mask discrepant pixels, and redo the least-squares fit.
+2. Least-squares fitting of the basic Payne labels and RV, starting at up to four different temperatures that fit well in the
+   previous step.  This avoids local minima.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit
+   is redone, two times.  Then the best solution is kept.  Every label can take any value that the network was trained on.
+3. If abundances of individual elements are requested, fit all labels together.  The elements start at the [Fe/H] and [alpha/H]
+   of the previous step.  Tweak the continuum, mask discrepant pixels, and redo the fit.
 4. Fine grid in RV with a parabola fit to the minimum (same as for the Cannon).
 5. Run MCMC (if requested).
 

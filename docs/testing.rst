@@ -50,7 +50,7 @@ Science validation
 ==================
 
 The scripts in ``validation`` compare |Doppler| with APOGEE DR17, Gaia and star clusters, and write a report with
-figures.  They need about 15 core-hours.  See ``validation/README.md``.
+figures.  They need about 20 core-hours.  See ``validation/README.md``.
 
 Because injected spectra are made with |Doppler|'s own models, they check the fitting algorithm
 (initial grid, least squares, fine RV grid, uncertainties), not how well the models match real stars.
