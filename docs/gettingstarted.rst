@@ -258,6 +258,39 @@ spectra also have errors in the sky subtraction and wavelengths: with M2FS, 13% 
 hundreds of km/s with small uncertainties, so check them, for example by comparing several exposures.
 
 
+.. _velocityrange:
+
+Velocity range
+==============
+
+By default, velocities between -1000 and 1000 km/s are searched.  If you know more about your stars, a smaller range is safer for
+faint spectra.  ``maxvel`` is either the largest absolute velocity or the lowest and highest one.  The velocities are the measured
+ones, before the barycentric correction.
+
+.. code-block:: python
+
+    out, model, specm = doppler.fit(spec, maxvel=[-400,400])
+
+On the command line this is ``--maxvel -400 400``.
+
+
+.. _binaries:
+
+Binaries and rotating stars
+===========================
+
+After the fit, the spectrum is cross-correlated with the best-fitting model.  The output has the velocity (``xcorr_vrel``) and height
+(``ccpeak``) of the highest peak, and its full width at half maximum (``ccpfwhm``, km/s).  ``autofwhm`` is the width for the model with
+itself.  If ``ccpfwhm`` is much larger than ``autofwhm``, then the star may rotate fast or be a binary.  The widths of
+very wide peaks (more than about 1000 km/s) are too small.  To see the full function, for example to look for a second peak:
+
+.. code-block:: python
+
+    ccf = doppler.rv.final_ccf(specm, model, rv=out['vrel'][0])
+    plt.plot(ccf['vel'][0], ccf['ccf'][0])
+    plt.plot(ccf['vel'][0], ccf['autoccf'][0])
+
+
 .. _hotstars:
 
 Hot stars
@@ -295,6 +328,7 @@ There are 7 main modules:
   - fit(): Fit a Cannon (default) or Payne model to a spectrum.
   - fit_cannon(), fit_payne(): The Cannon and Payne fitting functions called by fit().
   - jointfit(): Fit multiple spectra of the same star together.
+  - final_ccf(): Cross-correlate a spectrum with its best-fitting model.
   - fine_rv_grid(): Refine an RV on a velocity grid with a parabola fit to the chi-squared minimum.
   - ccorrelate(): cross-correlate two flux arrays.
   - normspec(): Normalize a spectrum.  Spec1D objects use this for their normalize() method.

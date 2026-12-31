@@ -45,6 +45,8 @@ if __name__ == "__main__":
     parser.add_argument('--notweak', action='store_true', help='Do not tweak the continuum using the model')
     parser.add_argument('--tpoly', action='store_true', help='Use low-order polynomial for tweaking')
     parser.add_argument('--tpolyorder', type=int, nargs=1, default=3, help='Polynomial order to use for tweaking')
+    parser.add_argument('--maxvel', type=float, nargs=2, default=[-1000.0,1000.0], metavar=('LOW','HIGH'),
+                        help='Range of velocities to search and fit in km/s (default -1000 1000)')
     args = parser.parse_args()
 
     t0 = time.time()
@@ -95,6 +97,7 @@ if __name__ == "__main__":
     notweak = args.notweak
     tpoly = args.tpoly
     tpolyorder = dln.first_el(args.tpolyorder)
+    maxvel = args.maxvel
 
     # Timestamp requested, set up logger
     if timestamp and verbose:
@@ -186,7 +189,7 @@ if __name__ == "__main__":
                 out, model, specm = doppler.fit(spec,payne=payne,fitparams=fitparams,fixparams=fixparams,
                                                 mcmc=mcmc,figfile=figfile,verbose=verbose,
                                                 cornername=cornername,nthreads=nthreads,notweak=notweak,
-                                                tpoly=tpoly,tpolyorder=tpolyorder)
+                                                tpoly=tpoly,tpolyorder=tpolyorder,maxvel=maxvel)
                 
                 # Save the output
                 if inpoutfile!='':
@@ -256,7 +259,7 @@ if __name__ == "__main__":
         sumstr, final, model, specmlist = doppler.jointfit(speclist,payne=payne,fitparams=fitparams,fixparams=fixparams,
                                                            mcmc=mcmc,saveplot=saveplot,snrcut=snrcut,
                                                            verbose=verbose,outdir=outdir,nthreads=nthreads,
-                                                           notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder)
+                                                           notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,maxvel=maxvel)
         
         # Save the output
         if verbose is True:
@@ -272,7 +275,8 @@ if __name__ == "__main__":
         # append best model
         # there's a model for each spectrum, each one gets an extension
         for i,m in enumerate(model):
-            hdu = fits.PrimaryHDU(m.flux)
+            # Spectra that could not be used have no model
+            hdu = fits.PrimaryHDU(None if m is None else m.flux)
             hdulist.append(hdu)
         hdulist.writeto(outfile,overwrite=True)
         hdulist.close()

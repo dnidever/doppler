@@ -77,6 +77,9 @@ When jointfit is used,
 2. Find weighted mean of all labels and Vhelio.
 3. Fit all spectra simultaneously determining one set of labels and a separate RV for each spectrum.
 
+If the separate fit of a spectrum fails, there is a warning and the spectrum is only used in step 3.  Spectra with almost no good pixels
+are left out, and their results are NaN.
+
    
 |Doppler| can be called from python directly or the command-line script ``doppler`` can be used.
 
@@ -99,6 +102,7 @@ Here are the various input arguments for command-line script ``doppler``::
                  [--fixpars FIXPARS] [--figfile FIGFILE] [-d OUTDIR] [-l] [-j]
                  [--snrcut SNRCUT] [-p] [-c] [-m] [-r READER] [-v] [-t]
                  [-nth NTHREADS] [--notweak] [--tpoly] [--tpolyorder TPOLYORDER]
+                 [--maxvel LOW HIGH]
                  files [files ...]
 
   Run Doppler fitting on spectra
@@ -131,6 +135,8 @@ Here are the various input arguments for command-line script ``doppler``::
     --tpoly               Use low-order polynomial for tweaking
     --tpolyorder TPOLYORDER
                           Polynomial order to use for tweaking
+    --maxvel LOW HIGH     Range of velocities to search and fit in km/s (default
+                          -1000 1000)
 
 *****
 Index
