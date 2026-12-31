@@ -27,7 +27,7 @@ def gh_reference(x, height, center, sigma, hcoef, binsize=1.0, nsub=2001):
             c[i] = 1.0
             poly += h * hermite_e.hermeval(w, c) / np.sqrt(math.factorial(i))
         f = np.exp(-0.5 * w**2) * poly
-        out[k] = np.trapz(f, w)
+        out[k] = np.sum(0.5*(f[1:]+f[:-1])*np.diff(w))     # trapezoidal rule
     return height * out / np.sqrt(2 * np.pi)
 
 
@@ -146,3 +146,90 @@ def test_gausshermitelsf_array_anyarray():
     any1 = lsf.anyarray(np.array([500.0, 1000.5, 1500.0]), xtype='pixels', order=0)
     assert np.all(np.isfinite(any1))
     assert any1.shape[0] == 3
+
+
+def gaussian_lsf(xtype, norder=1, npix=300):
+    """
+    GaussianLsf with a constant sigma of 0.3 A (1.5 pixels).
+
+    Parameters
+    ----------
+    xtype : str
+        Units of the sigma, 'Wave' or 'Pixels'.
+    norder : int, optional
+        Number of orders.
+    npix : int, optional
+        Number of pixels.
+
+    Returns
+    -------
+    lsf : GaussianLsf object
+        The LSF.
+    """
+    wave = np.array([6000+100*o+0.2*np.arange(npix) for o in range(norder)]).T
+    if norder == 1:
+        wave = wave.flatten()
+    return dlsf.GaussianLsf(wave=wave, xtype=xtype, sigma=np.full(wave.shape, 0.3 if xtype == 'Wave' else 1.5))
+
+
+def lsf_sigma(profile):
+    """
+    Standard deviation of LSF rows, in pixels.
+
+    Parameters
+    ----------
+    profile : numpy array
+        LSF array [Npix,Nlsf].
+
+    Returns
+    -------
+    sigma : numpy array
+        Standard deviation of each row.
+    """
+    x = np.arange(profile.shape[1])-profile.shape[1]//2
+    return np.sqrt(np.sum(profile*x**2, axis=1)/np.sum(profile, axis=1))
+
+
+@pytest.mark.parametrize('norder', [1, 2])
+@pytest.mark.parametrize('xtype', ['Wave', 'Pixels'])
+def test_gaussian_lsf_width(xtype, norder):
+    """All ways to get the LSF give the same width and unit integral."""
+    g = gaussian_lsf(xtype, norder)
+    o = norder-1
+    full = g.array(order=o)
+    if full.ndim == 3:
+        full = full[:, :, o]
+    for arr in [full, g.anyarray(np.arange(50, 60), order=o),
+                g(np.array([50, 150, 250]), order=o)]:
+        np.testing.assert_allclose(arr.sum(axis=1), 1.0)
+        np.testing.assert_allclose(lsf_sigma(arr), 1.5, rtol=0.03)
+    # On a new wavelength scale with half the step the width doubles in pixels
+    fine = g.anyarray(6010+100*o+0.1*np.arange(200), xtype='Wave', order=o, original=False)
+    np.testing.assert_allclose(lsf_sigma(fine), 3.0, rtol=0.03)
+
+
+def test_gaussian_lsf_fwhm_and_pars():
+    """FWHM is 2.35 sigma, and polynomial coefficients are evaluated in the right units."""
+    g = gaussian_lsf('Wave')
+    np.testing.assert_allclose(g.fwhm(), 0.3*2.35)
+    p = dlsf.GaussianLsf(wave=g.wave, xtype='Pixels', pars=np.array([1.0, 0.01]))
+    np.testing.assert_allclose(np.squeeze(p.sigma(np.array([0.0, 100.0]))), [1.0, 2.0])
+
+
+def test_gaussian_lsf_clean_and_trim():
+    """Zeros in the input sigma are replaced, and trimming keeps arrays in step."""
+    g = gaussian_lsf('Wave')
+    g._sigma[100:103] = 0.0
+    g.clean()
+    np.testing.assert_allclose(g.sigma(), 0.3, rtol=0.05)
+    g.trim(6010.0, 6030.0)
+    assert g.npix == len(g.sigma())
+    assert g.wave.min() >= 6010 and g.wave.max() <= 6030
+
+
+@pytest.mark.parametrize('profile', [1, 2])
+def test_wings_integral(profile):
+    """The LSF wings integrate to their amplitude (also with numpy 1, no np.atan)."""
+    x = np.arange(4001.0)-2000
+    wings = dlsf.ghwingsbin(x, np.tile([0.1, 0.0, 3.0], (4001, 1)), Wproftype=profile)
+    assert np.sum(wings) == pytest.approx(0.1, rel=0.02)

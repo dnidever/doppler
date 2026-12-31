@@ -192,20 +192,22 @@ def combine(speclist,wave=None,sum=False):
             spec = speclist[i]
         # Interpolate onto final wavelength scale
         spec2 = spec.interp(wave)
-        flux[:,:,i] = spec1.flux
-        err[:,:,i] = spec1.err
-        mask[:,:,i] = spec1.mask
+        flux[:,:,i] = spec2.flux.reshape(nwpix,nworder)
+        err[:,:,i] = spec2.err.reshape(nwpix,nworder)
+        mask[:,:,i] = spec2.mask.reshape(nwpix,nworder)
+        # Pixels that this spectrum does not cover have an error of zero
+        mask[:,:,i] |= (err[:,:,i]<=0)
+    # Bad pixels get (almost) no weight
+    err[mask] = 1e30
     # Weighted average
-    wt = 1.0 / np.maximum(err,0.0001)**2
+    wt = 1.0 / err**2
     aflux = np.sum(flux*wt,axis=2)/ np.sum(wt,axis=2)
     # uncertainty in weighted mean is 1/sqrt(sum(wt))
     # https://physics.stackexchange.com/questions/15197/how-do-you-find-the-uncertainty-of-a-weighted-average
     aerr = 1.0 / np.sqrt(np.sum(wt,axis=2))
     # mask is set only if all mask values are set
     #  and combine
-    amask = np.zeros((nwpix,nworder),bool)
-    for i in range(nspec):
-        amask = np.logical_and(amask,mask[:,:,i])
+    amask = np.all(mask,axis=2)
 
     # Sum or average?
     if sum is True:
@@ -213,7 +215,9 @@ def combine(speclist,wave=None,sum=False):
         aerr *= nspec
 
     # Create output spectrum object
-    ospec = Spec1D(aflux,err=aerr)
+    if nworder==1 and wave.ndim==1:
+        aflux,aerr,amask = aflux.flatten(),aerr.flatten(),amask.flatten()
+    ospec = Spec1D(aflux,err=aerr,wave=wave.copy(),mask=amask,wavevac=spec1.wavevac)
     # cannot handle LSF yet
 
     return ospec
@@ -322,7 +326,7 @@ class Spec1D(object):
             if self.mask.shape != self.flux.shape:
                 raise ValueError('Mask and Flux array sizes do not match')            
         if kw['mask'] is None:
-            self.mask = np.zeros(kw['flux'].shape,bool)
+            self.mask = np.zeros(self.flux.shape,bool)
             if norder==1:
                 self.mask = np.squeeze(self.mask)
         if kw['bitmask'] is not None:
@@ -334,7 +338,9 @@ class Spec1D(object):
         self.head = kw['head']
         if kw['lsftype'].lower() not in lsfclass.keys():
             raise ValueError(kw['lsftype']+' not supported yet')
-        self.lsf = lsfclass[kw['lsftype'].lower()](wave=kw['wave'],pars=kw['lsfpars'],
+        # Orders that were input as a list have been merged into one array
+        lsfwave = kw['wave'] if isinstance(kw['wave'],np.ndarray) else self.wave
+        self.lsf = lsfclass[kw['lsftype'].lower()](wave=lsfwave,pars=kw['lsfpars'],
                                                    xtype=kw['lsfxtype'],lsftype=kw['lsftype'],
                                                    sigma=kw['lsfsigma'])
         self.instrument = kw['instrument']
@@ -555,7 +561,9 @@ class Spec1D(object):
         return self
          
     def __rsub__(self, value):
-        return self - value        
+        newspec = self.copy()
+        newspec.flux = value - newspec.flux
+        return newspec
     
     def __mul__(self, value):
         newspec = self.copy()
@@ -609,7 +617,12 @@ class Spec1D(object):
         return self
       
     def __rtruediv__(self, value):
-        return self / value
+        newspec = self.copy()
+        newspec.flux = value / self.flux
+        # the fractional uncertainty does not change
+        if self.err is not None:
+            newspec.err = np.abs(newspec.flux) * self.err / np.abs(self.flux)
+        return newspec
 
     @property
     def wavevac(self):
@@ -646,7 +659,7 @@ class Spec1D(object):
             if type(data[0]) in (list,tuple,np.ndarray):
                 norder = len(data)
                 npix = np.zeros(norder,int)                
-                for d in data:
+                for i,d in enumerate(data):
                     npix[i] = np.array(d).size
                 return npix,norder,np.array(data[0][0]).dtype
             else:
@@ -765,7 +778,7 @@ class Spec1D(object):
         """        
         if self.wave is None:
             raise Exception("No wavelength information")
-        return utils.w2p(self[order].wave,w,assume_sorted=False,extrapolate=extrapolate)        
+        return utils.w2p(self[order].wave,w,extrapolate=extrapolate)
         
     def pix2wave(self,x,extrapolate=True,order=0):
         """
@@ -797,7 +810,7 @@ class Spec1D(object):
         """        
         if self.wave is None:
             raise Exception("No wavelength information")
-        return utils.p2w(self[order].wave,x,assume_sorted=False,extrapolate=extrapolate)        
+        return utils.p2w(self[order].wave,x,extrapolate=extrapolate)
 
     def dispersion(self,x=None,xtype='pixels',extrapolate=True,order=0):
         """
@@ -1029,7 +1042,7 @@ class Spec1D(object):
         else:
             lsfxtype = self.lsf.xtype
         ospec = Spec1D(oflux,wave=wave,err=oerr,mask=omask,lsftype='Gaussian',
-                       lsfxtype=lsfxtype,lsfsigma=osigma)
+                       lsfxtype=lsfxtype,lsfsigma=osigma,wavevac=self.wavevac)
         if hascont:
             ospec._cont = ocont
 
@@ -1067,7 +1080,7 @@ class Spec1D(object):
             if bitmask is not None:
                 bitmask[slc] = sp.bitmask
             if lsfsigma is not None:
-                lsfsigma[slc] = sp.lsf._sigma
+                lsfsigma[slc] = np.ravel(sp.lsf._sigma)
             cnt += sp.npix
         lsfpars = self[0].lsf.pars
         # Instantiate the new spec1d object
@@ -1528,7 +1541,7 @@ class Spec1D(object):
             origlsf = self.lsf.copy()
             self.lsf.wave = self.wave
             # Combine pars
-            if hasattr(self.lsf,'pars') and hasattr(newspec.lsf,'pars'):
+            if self.lsf.pars is not None and newspec.lsf.pars is not None:
                 origpars = origlsf.pars
                 newlsfshape = [np.max([origpars.shape[0],newspec.lsf.pars.shape[0]]),norder]
                 newpars = np.zeros(newlsfshape,float)
@@ -1542,8 +1555,11 @@ class Spec1D(object):
                 newsigma = np.zeros(newshape,float)
                 newsigma[0:origsp.npix,0:origsp.norder] = origsp.lsf._sigma
                 newsigma[0:newspec.npix,origsp.norder:] = newspec.lsf._sigma.copy()
+                self.lsf._sigma = newsigma
                 
         self.numpix = np.concatenate((self.numpix,newspec.numpix))
+        if hasattr(self,'lsf'):
+            self.lsf.numpix = self.numpix.copy()
         del origsp
         
     def barycorr(self):

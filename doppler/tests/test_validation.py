@@ -131,26 +131,21 @@ def test_real_apvisit_regression():
     assert o['chisq'] < 3
 
 
-def test_real_apvisit_cannon_payne_agree():
+def test_real_apvisit_cannon_payne_agree(real_payne):
     """Cannon and Payne RVs for the same spectrum should agree."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         spec = doppler.read(utils.datadir()+'apVisit-r13-9518-57729-104.fits')
         cout, _, _ = rv.fit_cannon(spec.copy())
-        try:
-            pout, _, _ = rv.fit_payne(spec.copy(), fitparams=['TEFF','LOGG','FE_H','ALPHA_H','RV'])
-        except (FileNotFoundError, OSError) as e:
-            pytest.skip('Payne model files not available: '+str(e))
+        pout, _, _ = rv.fit_payne(spec.copy(), model=real_payne,
+                                  fitparams=['TEFF','LOGG','FE_H','ALPHA_H','RV'])
     assert abs(cout['vhelio'][0]-pout['vhelio'][0]) < 0.3
 
 
-def test_payne_model_reused_for_second_spectrum(apvisit):
+def test_payne_model_reused_for_second_spectrum(apvisit, real_payne):
     """A Payne model prepared for one spectrum must work for a different one."""
     from doppler import payne
-    try:
-        model = payne.load_models()
-    except (FileNotFoundError, OSError) as e:
-        pytest.skip('Payne model files not available: '+str(e))
+    model = real_payne
     labels = {'TEFF': 4800.0, 'LOGG': 2.5, 'FE_H': 0.0, 'RV': 0.0}
     # Second spectrum with different wavelengths, so the LSF array differs
     npix = 3000

@@ -8,12 +8,13 @@ build-backend = "setuptools.build_meta"
 name = "doppler"
 version = "1.1.32"
 dependencies = [
-  "scipy",
+  "scipy<1.18",  # dlnpyutils 1.0.88 imports a private module that scipy 1.18 removed
   "numpy",
   "matplotlib",
   "astropy",
   "dill",
   "dlnpyutils",
+  "pandas",      # imported by dlnpyutils, which does not declare it
   "emcee",
   "corner",
   "annieslasso",
@@ -38,6 +39,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+test = ["pytest", "pytest-cov"]
 gui = ["PyQt5"]
 cli = [
   "rich",
