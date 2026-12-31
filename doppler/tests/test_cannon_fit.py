@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
-from doppler import cannon, rv
+from doppler import cannon, rv, utils
 from conftest import make_injected
 
 
@@ -63,6 +63,20 @@ def test_prepared_models_can_be_copied_and_reused(apvisit):
         for _ in range(2):
             m.prepare(apvisit)
             np.testing.assert_array_equal(m(**kw).flux, flux)
+
+
+def test_joint_least_squares_changes_the_velocities(apvisit, prepared_models):
+    """The joint fit corrects wrong initial RVs, also when it starts at [Fe/H]=0."""
+    vrel = [-40.0, 30.0]
+    specs = [make_injected(apvisit, prepared_models, 4700.0, 2.3, -0.4, v, 60, 70+i) for i, v in enumerate(vrel)]
+    specs = [utils.specprep(s) for s in specs]
+    initpar = np.array([4800.0, 2.5, 0.0, vrel[0]+3, vrel[1]-3])
+    out, _ = rv.multifit_lsq_cannon(specs, [prepared_models, prepared_models], initpar)
+    pars, err = out['pars'][0], out['parerr'][0]
+    np.testing.assert_allclose(pars[3:], vrel, atol=0.3)
+    assert pars[0] == pytest.approx(4700, abs=80)
+    assert pars[2] == pytest.approx(-0.4, abs=0.08)
+    assert np.all((err[3:] > 0) & (err[3:] < 0.5))
 
 
 @pytest.mark.slow
