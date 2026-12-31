@@ -4057,55 +4057,53 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False):
         return flux
 
     def multispec_interp_jac(x,*argv):
-        """ Compute the Jacobian matrix (an m-by-n matrix, where element (i, j)
-            is the partial derivative of f[i] with respect to x[j]). """
-        # We only have to recompute the full model if teff/logg/feh are being modified
-        # otherwise we just modify one spectrum's model
-        #print('jac')
-        #print(argv)
-        relstep = 0.02
-        npix = len(x)
-        npar = len(argv)
-        teff = argv[0]
-        logg = argv[1]
-        feh  = argv[2]
+        """
+        Compute the Jacobian matrix, with numerical derivatives.
+
+        Only the RV derivatives of one spectrum depend on its RV, so the full set of
+        models is only computed again for Teff, logg and [Fe/H].
+
+        Parameters
+        ----------
+        x : numpy array
+            Wavelengths of all spectra (not used, but needed by curve_fit).
+        *argv : float
+            Teff, logg, [Fe/H] and the RV of each spectrum.
+
+        Returns
+        -------
+        jac : numpy array
+            Derivative of each pixel (first axis) with respect to each parameter (second axis).
+        """
+        teff, logg, feh = argv[:3]
         vrel = argv[3:]
-        # Initialize jacobian matrix
-        jac = np.zeros((npix,npar),float)
+        jac = np.zeros((len(x),len(argv)),float)
         # Model at current values
         f0 = multispec_interp(x,*argv)
-        # Compute full models for teff/logg/feh
-        for i in range(3):
-            pars = np.array(copy.deepcopy(argv))
-            step = relstep*pars[i]
+        # Compute full models for teff/logg/feh.  The steps are absolute, because a
+        #  relative step would be zero for [Fe/H]=0.
+        for i,step in enumerate([5.0,0.01,0.01]):
+            pars = np.array(argv,float)
             pars[i] += step
             f1 = multispec_interp(x,*pars)
             # Hit an edge, try the negative value instead
-            nbd = np.sum(f1>1000)
-            if nbd>1000:
-                pars = np.array(copy.deepcopy(argv))
-                step = -relstep*pars[i]
-                pars[i] += step
+            if np.any(f1>1000):
+                step = -step
+                pars[i] = argv[i]+step
                 f1 = multispec_interp(x,*pars)
             jac[:,i] = (f1-f0)/step
-        # Compute model for single spectra
-        nspec = len(speclist)
+        # Compute model for single spectra.  The RVs are after the three stellar parameters.
+        vstep = 0.1    # km/s
         cnt = 0
-        for i in range(nspec):
-            vrel1 = vrel[i]
-            step = 1.0
-            vrel1 += step
+        for i in range(len(speclist)):
             npx = speclist[i].npix*speclist[i].norder
-            m = modlist[i]([teff,logg,feh],rv=vrel1)
+            m = modlist[i]([teff,logg,feh],rv=vrel[i]+vstep)
             if m is not None:
-                jac[cnt:cnt+npx,i] = (m.flux.T.flatten()-f0[cnt:cnt+npx])/step
-            else:
-                jac[cnt:cnt+npx,i] = 1e30
+                jac[cnt:cnt+npx,3+i] = (m.flux.T.flatten()-f0[cnt:cnt+npx])/vstep
             cnt += npx
-                
+
         return jac
 
-        
     # We are fitting 3 stellar parameters and Nspec relative RVs
 
     # Put all of the spectra into a large 1D array
