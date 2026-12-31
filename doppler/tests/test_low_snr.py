@@ -123,6 +123,47 @@ def test_find_starts_bright():
         rv.find_starts(make_spectrum(50, 137.0, 4), make_model, SAMPLES[2:])
 
 
+@pytest.mark.parametrize('maxvel,right', [([-300, 0], False), ([50, 300], True), ([90, 130], True), (150, True)])
+def test_find_starts_velocity_range(maxvel, right):
+    """Only velocities in the range are used, also if it does not include zero."""
+    starts = rv.find_starts(make_spectrum(50, 112.0, 3), make_model, SAMPLES, maxvel=maxvel)
+    vlo, vhi = rv.velocity_range(maxvel)
+    assert all(vlo <= s['RV'] <= vhi for s in starts)
+    assert (abs(starts[0]['RV']-112) < 5) == right
+
+
+@pytest.mark.parametrize('maxvel', [[100, -100], [0, 2000], 0, [1, 2, 3], np.nan])
+def test_wrong_velocity_range(maxvel):
+    """Impossible ranges give an error."""
+    with pytest.raises(ValueError):
+        rv.velocity_range(maxvel)
+
+
+def test_ccf_width():
+    """Position and width of a Gaussian peak, and NaN at the edge."""
+    vel = np.arange(-1000.0, 1000.0, 7.0)
+    vpeak, peak, fwhm = rv.ccf_width(vel, 0.8*np.exp(-0.5*((vel-33)/40)**2))
+    assert vpeak == pytest.approx(33, abs=0.5)
+    assert peak == pytest.approx(0.8, abs=0.01)
+    assert fwhm == pytest.approx(40*2.3548, rel=0.01)
+    assert np.isnan(rv.ccf_width(vel, np.exp(-0.5*((vel+1000)/40)**2))[2])
+
+
+def test_final_ccf():
+    """The cross-correlation gives the velocity, and is wider for a rotating star or a binary."""
+    model = make_model(SAMPLES[0], np.linspace(5000.0, 5500.0, 1200), 100.0)
+    single = make_spectrum(50, 130.0, 1)
+    ccf = rv.final_ccf(single, model, rv=100.0)
+    assert ccf['xcorr_vrel'][0] == pytest.approx(130, abs=3)
+    assert ccf['ccpfwhm'][0] == pytest.approx(ccf['autofwhm'][0], rel=0.05)
+    assert ccf['vel'][0][np.argmax(ccf['autoccf'][0])] == pytest.approx(100)
+    binary = single.copy()
+    binary.flux = 0.5*(single.flux+make_spectrum(50, 270.0, 2).flux)
+    assert rv.final_ccf(binary, model, rv=100.0)['ccpfwhm'][0] > 1.3*ccf['ccpfwhm'][0]
+    single.mask[:] = True
+    assert np.isnan(rv.final_ccf(single, model)['ccpfwhm'][0])
+
+
 def test_find_starts_faint():
     """All plausible velocities of a faint spectrum are returned, up to the maximum number."""
     found, several = 0, 0

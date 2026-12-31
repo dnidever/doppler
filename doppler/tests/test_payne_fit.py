@@ -358,6 +358,69 @@ def test_joint_fit(toy_payne, fixparams):
         np.testing.assert_allclose(final[name], out[name][0], rtol=1e-6)
 
 
+def test_velocity_range(toy_payne):
+    """The velocity stays inside of the allowed range, for single and joint fits."""
+    spec = make_toy_spectrum(toy_payne, TRUE)
+    out = quiet_fit(rv.fit, spec, models=toy_payne.copy(), payne=True, maxvel=[-50, 100])[0]
+    check_labels(out, TRUE)
+    out = quiet_fit(rv.fit, spec, models=toy_payne.copy(), payne=True, maxvel=[-300, -100])[0]
+    assert -300 <= out['vrel'][0] <= -100
+    final = quiet_fit(rv.jointfit, [spec, spec.copy()], models=toy_payne.copy(), payne=True, maxvel=[-50, 100])[1]
+    np.testing.assert_allclose(final['vrel'], TRUE['RV'], atol=0.2)
+
+
+def test_ccf_columns(toy_payne):
+    """The cross-correlation agrees with the fit, and the width with that of the model."""
+    out, model, specm = quiet_fit(rv.fit, make_toy_spectrum(toy_payne, TRUE), models=toy_payne.copy(), payne=True)
+    assert out['xcorr_vrel'][0] == pytest.approx(TRUE['RV'], abs=1.0)
+    assert out['ccpeak'][0] > 0.9
+    assert out['ccpfwhm'][0] == pytest.approx(out['autofwhm'][0], rel=0.05)
+
+
+def test_joint_fit_with_bad_spectra(toy_payne, monkeypatch):
+    """A spectrum without data is left out, and one with a failed fit is still used in the joint fit."""
+    vrel = [10.0, 30.0, 50.0, 70.0]
+    specs = [make_toy_spectrum(toy_payne, dict(TRUE, RV=v), seed=i) for i, v in enumerate(vrel)]
+    for i, s in enumerate(specs):
+        s.filename, s.bc = 'visit%d.fits' % i, 25-vrel[i]
+    specs[0].mask[:] = True
+    specs[0].err[:] = 1e30
+    fit_payne = rv.fit_payne
+
+    def fail_one(spec, **kwargs):
+        """fit_payne(), but it fails for one of the spectra."""
+        if spec.filename == 'visit2.fits':
+            raise RuntimeError('no convergence')
+        return fit_payne(spec, **kwargs)
+    monkeypatch.setattr(rv, 'fit_payne', fail_one)
+    with pytest.warns(RuntimeWarning) as record:
+        out, final, models, specm = rv.jointfit(specs, models=toy_payne.copy(), payne=True)
+    text = [str(r.message) for r in record]
+    assert any('Leaving out' in x and 'visit0' in x for x in text)
+    assert any('failed' in x and 'visit2' in x for x in text)
+    check_labels(out, {k: v for k, v in TRUE.items() if k != 'RV'})
+    assert len(final) == len(models) == len(specm) == 4
+    assert np.isnan(final['vrel'][0]) and final['filename'][0] == 'visit0.fits' and models[0] is None
+    np.testing.assert_allclose(final['vrel'][1:], vrel[1:], atol=0.3)
+
+
+def test_joint_fit_raises_if_everything_fails(toy_payne, monkeypatch):
+    """A problem of all spectra, like a wrong option, is not hidden."""
+    specs = [make_toy_spectrum(toy_payne, TRUE, seed=i) for i in range(2)]
+
+    def fail(*args, **kwargs):
+        """Stand-in that always fails."""
+        raise RuntimeError('wrong option')
+    monkeypatch.setattr(rv, 'fit_payne', fail)
+    with pytest.raises(RuntimeError, match='wrong option'):
+        quiet_fit(rv.jointfit, specs, models=toy_payne.copy(), payne=True)
+    for s in specs:
+        s.mask[:] = True
+        s.err[:] = 1e30
+    with pytest.raises(ValueError, match='None of the spectra'):
+        quiet_fit(rv.jointfit, specs, models=toy_payne.copy(), payne=True)
+
+
 def test_joint_fit_does_not_load_default_model(toy_payne, monkeypatch):
     """The input model is used for the individual fits as well."""
     def fail():

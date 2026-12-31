@@ -43,7 +43,7 @@ def test_help():
     """--help works and lists the main options."""
     out = run('--help')
     assert out.returncode == 0
-    for opt in ['--payne', '--joint', '--fixpars']:
+    for opt in ['--payne', '--joint', '--fixpars', '--maxvel']:
         assert opt in out.stdout
 
 
@@ -58,7 +58,7 @@ def test_failure_is_reported(tmp_path):
 @pytest.mark.slow
 def test_single_spectrum(tmp_path):
     """Fit one spectrum with verbose, time-stamped output and a plot."""
-    out = run(APVISIT, '-d', tmp_path, '-v', '-t', '-p')
+    out = run(APVISIT, '-d', tmp_path, '-v', '-t', '-p', '--maxvel', -200, 100)
     assert out.returncode == 0, out.stderr
     base = 'apVisit-r13-9518-57729-104'
     tab = Table.read(str(tmp_path/(base+'_doppler.fits')), 1)

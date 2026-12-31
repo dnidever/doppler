@@ -1107,6 +1107,245 @@ def spec_resid(pars,wave,flux,err,models,spec):
     return resid
 
 
+def velocity_range(maxvel):
+    """
+    Lowest and highest velocity of a fit.
+
+    Parameters
+    ----------
+    maxvel : float or list
+         The largest absolute velocity, or [lowest, highest] (km/s).
+
+    Returns
+    -------
+    vlo : float
+         Lowest velocity (km/s).
+    vhi : float
+         Highest velocity (km/s).
+
+    Raises
+    ------
+    ValueError
+         If the range is empty or goes beyond +/-1000 km/s, which the models do not support.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         vlo, vhi = velocity_range([-300,100])
+
+    """
+    values = np.atleast_1d(np.asarray(maxvel,float))
+    if values.size==1:
+        values = np.array([-values[0],values[0]])
+    if values.size!=2 or not (-1000 <= values[0] < values[1] <= 1000):
+        raise ValueError('maxvel must be a velocity or [lowest, highest], within +/-1000 km/s: '+str(maxvel))
+    return float(values[0]),float(values[1])
+
+
+def ccf_width(vel,ccf):
+    """
+    Position, height and full width at half maximum of the highest peak.
+
+    The half maximum is measured from the median of the cross-correlation function, so the
+    width is too small if the peak fills a large part of the velocity range.
+
+    Parameters
+    ----------
+    vel : numpy array
+         Velocities (km/s).
+    ccf : numpy array
+         Cross-correlation function.
+
+    Returns
+    -------
+    vpeak : float
+         Velocity of the peak (km/s).
+    peak : float
+         Height of the peak.
+    fwhm : float
+         Full width at half maximum (km/s).  NaN if the peak is at the edge of the range.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         vpeak, peak, fwhm = ccf_width(vel,ccf)
+
+    """
+    k = np.argmax(ccf)
+    vpeak = np.interp(k+_parabola_offset(ccf,k),np.arange(len(ccf)),vel)
+    half = 0.5*(ccf[k]+np.median(ccf))
+    left, = np.where(ccf[:k]<half)
+    right, = np.where(ccf[k:]<half)
+    if len(left)==0 or len(right)==0:
+        return vpeak,ccf[k],np.nan
+    lo,hi = left[-1],k+right[0]
+    # Linear interpolation between the pixels around the half maximum
+    vlo = np.interp(half,ccf[lo:lo+2],vel[lo:lo+2])
+    vhi = np.interp(-half,-ccf[hi-1:hi+1],vel[hi-1:hi+1])
+    return vpeak,ccf[k],vhi-vlo
+
+
+def final_ccf(spec,model,rv=0.0,halfwidth=1000.0):
+    """
+    Cross-correlation of a spectrum with its best-fitting model.
+
+    It shows features that the fit does not describe.  A second star gives a second peak or
+    a wide one, and rotation makes the peak wider than the one of the model with itself.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum, normalized and masked, e.g. the third output of fit().
+    model : Spec1D object
+         The best-fitting model at the velocity of the star, e.g. the second output of fit().
+    rv : float, optional
+         Velocity of the model (km/s).  Default is 0, which gives velocities relative to it.
+    halfwidth : float, optional
+         Largest velocity difference from the model (km/s).  Default is 1000 km/s.
+
+    Returns
+    -------
+    out : numpy structured array
+         One element, with the columns
+           - vel, ccf, ccferr : velocities (km/s), cross-correlation function and uncertainties
+           - autoccf : the model cross-correlated with itself, with the same mask
+           - xcorr_vrel : velocity of the highest peak (km/s)
+           - ccpeak : height of the peak
+           - ccpfwhm, autofwhm : full widths at half maximum of ccf and autoccf (km/s)
+
+    Notes
+    -----
+    All good pixels have the same weight, so for faint spectra xcorr_vrel is less reliable
+    than the fitted velocity.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         out, model, specm = fit(spec)
+         ccf = final_ccf(specm,model,rv=out['vrel'][0])
+         plt.plot(ccf['vel'][0],ccf['ccf'][0])
+
+    """
+    # Put both on the same logarithmic wavelength scale
+    wavelog = utils.make_logwave_scale(spec.wave,vel=0.0)
+    nw = wavelog.shape[0]
+    obs,template = spec.interp(wavelog),model.interp(wavelog)
+    dwlog = np.median(dln.slope(np.log10(wavelog)))
+    maxlag = int(np.ceil(np.log10(1+halfwidth/cspeed)/dwlog))
+    maxlag = np.minimum(np.maximum(maxlag,10),nw-3)
+    lag = np.arange(-maxlag,maxlag+1)
+    out = np.zeros(1,dtype=[(n,float,len(lag)) for n in ['vel','ccf','ccferr','autoccf']]+
+                   [(n,float) for n in CCF_COLUMNS])
+    for n in out.dtype.names[1:]: out[n] = np.nan
+    # Relativistic terms are negligible, but shifts multiply the wavelengths
+    out['vel'] = rv+(10**(lag*dwlog)-1)*(cspeed+rv)
+    flux,err,tflux = [np.array(a.reshape(nw,-1),float) for a in (obs.flux,obs.err,template.flux)]
+    good = np.isfinite(flux) & np.isfinite(err) & (err>0) & (err<1e10) & np.isfinite(tflux) & (tflux>0)
+    if obs.mask is not None: good &= ~obs.mask.reshape(nw,-1)
+    # Leave out orders with (almost) no good pixels
+    keep = np.sum(good,axis=0)>10
+    if not np.any(keep):
+        return out
+    flux,err,tflux,good = [a[:,keep] for a in (flux,err,tflux,good)]
+    # Bad pixels are NaN.  They also need normal uncertainties
+    err[~good] = np.median(err[good])
+    tflux[~(np.isfinite(tflux) & (tflux>0))] = np.nan
+    ccf,ccferr = ccorrelate(tflux,np.where(good,flux,np.nan),lag,err)
+    auto,_ = ccorrelate(tflux,np.where(good,tflux,np.nan),lag,err)
+    out['ccf'],out['ccferr'],out['autoccf'] = ccf,ccferr,auto
+    if np.all(np.isfinite(ccf)):
+        out['xcorr_vrel'],out['ccpeak'],out['ccpfwhm'] = ccf_width(out['vel'][0],ccf)
+    if np.all(np.isfinite(auto)):
+        out['autofwhm'] = ccf_width(out['vel'][0],auto)[2]
+    return out
+
+# Results of final_ccf() that are added to the output of the fits
+CCF_COLUMNS = ['xcorr_vrel','ccpeak','ccpfwhm','autofwhm']
+
+
+def prepare_visit(spec,mingood=0.05):
+    """
+    Normalize and mask one spectrum of a joint fit, and get its barycentric correction.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum.  It is not modified.
+    mingood : float, optional
+         Lowest usable fraction of good pixels.  Default is 0.05.
+
+    Returns
+    -------
+    sp : Spec1D object
+         The normalized and masked spectrum.
+    bc : float
+         Barycentric correction (km/s).
+
+    Raises
+    ------
+    ValueError
+         If the spectrum has too few good pixels.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         sp, bc = prepare_visit(spec)
+
+    """
+    sp = utils.specprep(spec.copy())   # mask and normalize
+    # Mask outliers
+    sp = utils.maskoutliers(sp)
+    good = np.isfinite(sp.flux) & np.isfinite(sp.err) & (sp.err>0) & (sp.err<1e10)
+    if sp.mask is not None: good &= ~sp.mask
+    if np.mean(good)<mingood:
+        raise ValueError('Only %d good pixels' % np.sum(good))
+    bc = spec.barycorr() if spec.bc is None else spec.bc
+    return sp,bc
+
+
+def restore_visits(info,good,final,bmodel,specmlist,speclist):
+    """
+    Put the spectra that a joint fit could not use back into its output.
+
+    Parameters
+    ----------
+    info : numpy structured array
+         Catalog of all spectra, with NaN for those that were not used.
+    good : list of int
+         Indices of the spectra that were used.
+    final : numpy structured array
+         Results of the used spectra, with the same columns as `info`.
+    bmodel : list of Spec1D objects
+         Models of the used spectra.
+    specmlist : list of Spec1D objects
+         Masked spectra that were used.
+    speclist : list of Spec1D objects
+         All of the original spectra.
+
+    Returns
+    -------
+    final : numpy structured array
+         Results with one row per input spectrum.  Unused ones only have the filename and S/N.
+    bmodel : list
+         Models, or None for unused spectra.
+    specmlist : list of Spec1D objects
+         Masked spectra, or a copy of the original for unused ones.
+    """
+    allfinal = info.copy()
+    allfinal[good] = final
+    models,spectra = dict(zip(good,bmodel)),dict(zip(good,specmlist))
+    return (allfinal,[models.get(i) for i in range(len(speclist))],
+            [spectra[i] if i in spectra else speclist[i].copy() for i in range(len(speclist))])
+
+
 def fine_rv_grid(chisqfunc,v0,halfwidth=10.0,ngrid=41):
     """
     Refine an RV by evaluating chi-squared on a velocity grid around v0 and
@@ -1569,7 +1808,8 @@ def move_inside_bounds(pars,bounds):
     return np.clip(pars,lower+margin,upper-margin)
 
 
-def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbose=False,tol=1e-8):
+def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbose=False,tol=1e-8,
+                  maxvel=1000.0):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -1596,6 +1836,9 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
     tol : float, optional
          The fit stops when the relative change of chi-squared or of the parameters is
          smaller than this.  Default is 1e-8.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -1672,6 +1915,9 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
 
     # Calculate the bounds
     bounds = sp.mkbounds(fitparams,allinitpar)
+    if 'RV' in fitparams:
+        rvind = fitparams.index('RV')
+        bounds[0][rvind],bounds[1][rvind] = velocity_range(maxvel)
     allinitpar = move_inside_bounds(allinitpar,bounds)
         
     # Use curve_fit
@@ -1841,8 +2087,8 @@ def find_starts(spec,getmodel,samples,maxvel=1000.0,nstarts=4,nvelstarts=4,maxdc
          a wavelength array, or None if the models do not cover it.
     samples : numpy structured array
          Parameters of the templates, with columns teff (K), logg, feh and optionally alphafe.
-    maxvel : float, optional
-         The maximum velocity (km/s).  Default is 1000 km/s.
+    maxvel : float or list, optional
+         The maximum velocity, or [lowest, highest] (km/s).  Default is 1000 km/s.
     nstarts : int, optional
          Largest number of starting points with different temperatures.  Default is 4.
     nvelstarts : int, optional
@@ -1885,9 +2131,12 @@ def find_starts(spec,getmodel,samples,maxvel=1000.0,nstarts=4,nvelstarts=4,maxdc
     wavelog = utils.make_logwave_scale(spec.wave,vel=0.0)
     obs = spec.interp(wavelog)
     dwlog = np.median(dln.slope(np.log10(wavelog)))
-    maxlag = np.maximum(int(np.ceil(np.log10(1+maxvel/cspeed)/dwlog)),10)
-    maxlag = np.minimum(maxlag,wavelog.shape[0]-1)
-    lag = np.arange(-maxlag,maxlag+1)
+    vlo,vhi = velocity_range(maxvel)
+    pixlo,pixhi = [np.sign(v)*np.log10(1+np.abs(v)/cspeed)/dwlog for v in (vlo,vhi)]
+    laglo,laghi = int(np.floor(pixlo)),int(np.ceil(pixhi))
+    if laghi-laglo<2: laglo,laghi = laglo-1,laghi+1    # a peak needs three points
+    maxlag = wavelog.shape[0]-1
+    lag = np.arange(np.maximum(laglo,-maxlag),np.minimum(laghi,maxlag)+1)
     vel = (10**(lag*dwlog)-1)*cspeed
 
     # Chi-squared of each template at all velocities
@@ -1921,10 +2170,11 @@ def find_starts(spec,getmodel,samples,maxvel=1000.0,nstarts=4,nvelstarts=4,maxdc
     #  the best template fitted to itself.
     template = getmodel(samples[np.argmin(grid['chisq'])],wavelog)
     template.err = np.where(np.isfinite(template.flux) & (template.flux>0),1.0,1e30)
-    auto,_,_ = chisqlag(template,template,lag)
-    low, = np.where(auto[maxlag:] < 0.5*auto[maxlag])
-    halfwidth = low[0] if len(low)>0 else maxlag
-    minsep = vel[maxlag+np.minimum(np.maximum(2*halfwidth,3),maxlag)]
+    autolag = np.arange(np.minimum(np.maximum(int(np.ceil(np.log10(1+1000.0/cspeed)/dwlog)),10),maxlag)+1)
+    auto,_,_ = chisqlag(template,template,autolag)
+    low, = np.where(auto < 0.5*auto[0])
+    halfwidth = low[0] if len(low)>0 else autolag[-1]
+    minsep = (10**(np.minimum(np.maximum(2*halfwidth,3),autolag[-1])*dwlog)-1)*cspeed
     peak = np.r_[False,(best[1:-1]>=best[:-2]) & (best[1:-1]>=best[2:]),False] & (best>limit)
     nvel = 0
     for k in np.where(peak)[0][np.argsort(-best[peak],kind='stable')]:
@@ -1934,6 +2184,8 @@ def find_starts(spec,getmodel,samples,maxvel=1000.0,nstarts=4,nvelstarts=4,maxdc
         row['vrel'] = np.interp(k+_parabola_offset(best,k),np.arange(len(lag)),vel)
         starts += select_starts(row)
         nvel += 1
+    # The first and last pixel can be just outside of the range
+    for s in starts: s['RV'] = np.clip(s['RV'],vlo,vhi)
 
     if verbose:
         print('Starting points:')
@@ -2120,7 +2372,7 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
 
 
 def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=True,
-                         usepoly=False,polyorder=3,prior=True,verbose=False):
+                         usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0):
     """
     Least-squares fits from several starting points.  The best solution is kept.
 
@@ -2152,6 +2404,9 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
          fits themselves do not use it.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -2183,7 +2438,7 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
     def lsqfit(fitspec,initpar,tol):
         """Run fit_lsq_payne().  See fit_multistart()."""
         return fit_lsq_payne(fitspec,model,initpar=initpar,fitparams=fitparams,
-                             fixparams=fixparams,verbose=verbose,tol=tol)
+                             fixparams=fixparams,verbose=verbose,tol=tol,maxvel=maxvel)
 
     return fit_multistart(spec,[start | fixparams for start in starts],lsqfit,
                           startmodel=lambda pars: model(model.mklabels(pars)),
@@ -2354,7 +2609,8 @@ def fit_mcmc_payne(spec,model=None,fitparams=None,fixparams={},initpar=None,step
 
 def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
               verbose=False,figfile=None,mcmc=False,cornername=None,nthreads=None,
-              notweak=False,tpoly=False,tpolyorder=3,nstarts=4,prior=True):
+              notweak=False,tpoly=False,tpolyorder=3,nstarts=4,prior=True,
+              maxvel=1000.0):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Payne model.
 
@@ -2401,6 +2657,9 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     prior : bool, optional
          Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
            fit equally well.  See solution_penalty().  Default is True.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -2485,6 +2744,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         known = 'TEFF' in fixparams or (estimates is not None and 'TEFF' in ukeys)
         knownrv = 'RV' in fixparams or (estimates is not None and 'RV' in ukeys)
         starts = find_starts(specm,getmodel,default_xcorr_samples_payne(),nstarts=1 if known else nstarts,
+                             maxvel=maxvel,
                              nvelstarts=0 if knownrv or nstarts==1 else 4,prior=prior,verbose=verbose)
     else:
         starts = [{'TEFF':uest['TEFF'],'LOGG':uest['LOGG'],'FE_H':uest['FE_H'],
@@ -2515,18 +2775,20 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     #  pixels that are very discrepant from the best-fit model
     tweakpars = {'usepoly':tpoly,'polyorder':tpolyorder}
     lsout, lsmodel, specm = fit_multistart_payne(specm,model,starts,fitparams=basicparams,fixparams=fixparams,
-                                                 tweak=not notweak,prior=prior,verbose=verbose,**tweakpars)
+                                                 tweak=not notweak,prior=prior,verbose=verbose,
+                                                 maxvel=maxvel,**tweakpars)
     if len(elements)>0:
         initpar = dict(zip(basicparams,lsout['pars'][0]))
         if estimates is not None:    # the basic fit has no estimates of these
             initpar.update({k:uest[k] for k in ukeys if k in fitparams and k not in basicparams})
         lsout, lsmodel = fit_lsq_payne(specm,model,initpar=initpar,fitparams=fitparams,
-                                       fixparams=fixparams,verbose=verbose)
+                                       fixparams=fixparams,verbose=verbose,maxvel=maxvel)
         if notweak is False:
             specm = tweakcontinuum(specm,lsmodel,**tweakpars)
             specm = utils.maskdiscrepant(specm,lsmodel,verbose=verbose)
             lsout, lsmodel = fit_lsq_payne(specm,model,initpar=dict(zip(fitparams,lsout['pars'][0])),
-                                           fitparams=fitparams,fixparams=fixparams,verbose=verbose)
+                                           fitparams=fitparams,fixparams=fixparams,verbose=verbose,
+                                           maxvel=maxvel)
     lspars = lsout['pars'][0]
     lsperror = lsout['parerr'][0]
         
@@ -2557,6 +2819,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
     halfwidth = np.clip(10*np.nan_to_num(lsperror[rvind],nan=1.0),10.0,30.0)
     finerv,finerverr,finechisq,_,_ = fine_rv_grid(rvchisq,lspars[rvind],halfwidth=halfwidth)
+    finerv = np.clip(finerv,*velocity_range(maxvel))
     finechisq = np.sqrt(finechisq/ngdpix)
     if verbose is True:
         print('Fine grid best RV = %5.2f km/s' % finerv)
@@ -2611,7 +2874,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         name = fitparams[k].lower()
         if name != 'rv':  # Skip RV
             dtlist += [(name,np.float32),(name+'err',np.float32)]
-    dtlist += [('chisq',np.float32),('bc',np.float32)]
+    dtlist += [('chisq',np.float32),('bc',np.float32)]+[(n,np.float32) for n in CCF_COLUMNS]
     dtype = np.dtype(dtlist)
     out = np.zeros(1,dtype=dtype)
     out['vhelio'] = vhelio
@@ -2624,6 +2887,9 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
             out[name+'err'] = fperror[k]
     out['chisq'] = fchisq
     out['bc'] = bc
+    # Cross-correlation with the best-fitting model
+    ccf = final_ccf(specm,fmodel,rv=vrel)
+    for n in CCF_COLUMNS: out[n] = ccf[n]
     
     # Make diagnostic figure
     if figfile is not None:
@@ -2644,7 +2910,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     return out, fmodel, specm
 
 
-def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None,verbose=False):
+def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None,verbose=False,maxvel=1000.0):
     """
     Least Squares fitting with forward modeling of multiple spectra simultaneously.
     
@@ -2664,6 +2930,9 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
          Initial estimate for [teff, logg, feh, RV, etc.], optional.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -2708,8 +2977,7 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
     labelbounds = make_payne_bounds(fitparams,initpar[0:nfitparams],modlist[0].limits)
     lbounds[0:nfitparams] = labelbounds[0]
     ubounds[0:nfitparams] = labelbounds[1]    
-    lbounds[nfitparams:] = -1000
-    ubounds[nfitparams:] = 1000    
+    lbounds[nfitparams:],ubounds[nfitparams:] = velocity_range(maxvel)
     bounds = (lbounds, ubounds)
     initpar = move_inside_bounds(initpar,bounds)
 
@@ -2760,7 +3028,7 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
 
 def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,snrcut=10.0,
                    saveplot=False,verbose=False,outdir=None,nthreads=None,
-                   notweak=False,tpoly=False,tpolyorder=3):
+                   notweak=False,tpoly=False,tpolyorder=3,maxvel=1000.0):
     """
     This fits a Payne model to multiple spectra of the same star.
 
@@ -2798,6 +3066,9 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     tpolyorder : int, optional
          Polynomial order to use for continuum tweaking if tpoly=True.
            Default is 3 (cubic).
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -2809,6 +3080,18 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
          List of best-fitting model spectra.
     specmlist : list of Spec1D object
          List of the observed spectrua with discrepant and outlier pixels masked.
+
+    Raises
+    ------
+    ValueError
+         If none of the spectra can be used.  If all individual fits fail, the error of the
+         last one is raised.
+
+    Notes
+    -----
+    If the individual fit of a spectrum fails, there is a warning and the spectrum is only used
+    in the joint fit, like one below the S/N cut.  Spectra with almost no good pixels are left
+    out.  Their results are NaN and their models None.
 
     Example
     -------
@@ -2860,7 +3143,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     for k in range(nfitparams):
         name = fitparams[k].lower()
         dtlist += [(name,np.float32),(name+'err',np.float32)]
-    dtlist += [('chisq',float),('bc',float)]
+    dtlist += [('chisq',float),('bc',float)]+[(n,float) for n in CCF_COLUMNS]
     dt = np.dtype(dtlist)
     info = np.zeros(nspec,dtype=dt)
     for n in dt.names: info[n] = np.nan
@@ -2871,7 +3154,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     # Make sure some spectra pass the S/N cut
     hisnr, nhisnr = dln.where(info['snr']>snrcut)
     if nhisnr < np.ceil(0.25*nspec):
-        snr = np.flip(np.sort(info['snr']))
+        snr = np.flip(np.sort(np.nan_to_num(info['snr'])))
         snrcut = snr[np.minimum(np.maximum(int(np.ceil(0.25*nspec)),4),nspec-1)]
         if verbose is True:
             print('Lowering S/N cut to %5.1f so at least 25%% of the spectra pass the cut' % snrcut)
@@ -2880,12 +3163,22 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     if verbose is True: print('Step #1: Fitting the individual spectra')
     specmlist = []
     modlist = []
+    good = []          # spectra that can be used
+    error,nfitted = None,0
     for i in range(len(speclist)):
         spec = speclist[i].copy()
         if verbose is True:
             print('Fitting spectrum '+str(i+1))
             print(speclist[i].filename)
+        # Spectra without data cannot be used at all
+        try:
+            sp,bc = prepare_visit(speclist[i])
+        except Exception as e:
+            warnings.warn('Leaving out spectrum %d (%s): %s' % (i+1,speclist[i].filename,e),RuntimeWarning)
+            continue
+        good.append(i)
         # Only do this for spectra with S/N>10 or 15
+        fitted = False
         if spec.snr>snrcut:
             # Save the plot, figure the output figure filename
             figfile = None
@@ -2895,47 +3188,55 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
                 if outdir is not None: figfile = outdir+'/'+figfile
                 if (outdir is None) & (fdir != ''): figfile = fdir+'/'+figfile
             # Fit the spectrum
-            fitparams1 = fitparams+['RV']  # make sure to fit the RV
-            out, bmodel, specm = fit_payne(spec,model=model,fitparams=fitparams1,fixparams=fixparams,
-                                           verbose=verbose,mcmc=mcmc,figfile=figfile,
-                                           notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder)
-            # Save the "prepared" DopplerPayneModel object, but don't
-            # copy the original data (~200MB).
-            pmodel = model.copy()  # points to original data
-            pmodel.prepare(specm)   # Now prepare the model
-            modlist.append(pmodel)
-            specmlist.append(specm.copy())
-            info['vhelio'][i] = out['vhelio'][0]
-            info['vrel'][i] = out['vrel'][0]
-            info['vrelerr'][i] = out['vrelerr'][0]
-            for k in range(nfitparams):                
-                name = fitparams[k].lower()
-                info[name][i] = out[name][0]
-                info[name+'err'][i] = out[name+'err'][0]
-            info['chisq'][i] = out['chisq'][0]
-            info['bc'][i] = out['bc'][0]
-        else:
-            if verbose is True:
-                print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))
-            # Just get the spectrum
-            sp = speclist[i].copy()
-            sp = utils.specprep(sp)   # mask and normalize
-            # Mask outliers
-            sp = utils.maskoutliers(sp)
-            specmlist.append(sp)                
+            try:
+                fitparams1 = fitparams+['RV']  # make sure to fit the RV
+                out, bmodel, specm = fit_payne(spec,model=model,fitparams=fitparams1,fixparams=fixparams,
+                                               verbose=verbose,mcmc=mcmc,figfile=figfile,
+                                               notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,
+                                               maxvel=maxvel)
+                # Save the "prepared" DopplerPayneModel object, but don't
+                # copy the original data (~200MB).
+                pmodel = model.copy()  # points to original data
+                pmodel.prepare(specm)   # Now prepare the model
+                modlist.append(pmodel)
+                specmlist.append(specm.copy())
+                info['vhelio'][i] = out['vhelio'][0]
+                info['vrel'][i] = out['vrel'][0]
+                info['vrelerr'][i] = out['vrelerr'][0]
+                for k in range(nfitparams):                
+                    name = fitparams[k].lower()
+                    info[name][i] = out[name][0]
+                    info[name+'err'][i] = out[name+'err'][0]
+                info['chisq'][i] = out['chisq'][0]
+                info['bc'][i] = out['bc'][0]
+                fitted = True
+                nfitted += 1
+            except Exception as e:
+                error = e
+                warnings.warn('The fit of spectrum %d (%s) failed: %s.  It is only used in the joint fit' %
+                              (i+1,speclist[i].filename,e),RuntimeWarning)
+        elif verbose is True:
+            print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))
+        if not fitted:
             # Save the "prepared" DopplerPayneModel object, but don't
             # copy the original data (~200MB).
             pmodel = model.copy()   # points to original data
             pmodel.prepare(sp)   # Now prepare the model
             modlist.append(pmodel)
+            specmlist.append(sp)
             # at least need BC
-            if speclist[i].bc is None:
-                info['bc'][i] = speclist[i].barycorr()
-            else:
-                info['bc'][i] = speclist[i].bc                
+            info['bc'][i] = bc
         if verbose is True: print(' ')
+    if len(good)==0:
+        raise ValueError('None of the spectra can be used')
+    # If all fits fail then the problem is not a single bad spectrum
+    if error is not None and nfitted==0:
+        raise error
+    # Continue with the good spectra.  The others are added to the output at the end
+    allspec,allinfo = speclist,info
+    speclist,info = [allspec[i] for i in good],info[good]
+    nspec = len(good)
 
-        
     # Step 2) Find weighted mean labels
     if verbose is True: print('Step #2: Getting weighted mean labels')
     gd, ngd = dln.where(np.isfinite(info['chisq']))
@@ -2981,7 +3282,8 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
         print(' ')
         print('Step #3: Fitting all spectra simultaneously')
     out1, fmodels1 = multifit_lsq_payne(specmlist,modlist,fitparams=fitparams,
-                                        fixparams=fixparams,initpar=initpar1)
+                                        fixparams=fixparams,initpar=initpar1,
+                                        maxvel=maxvel)
     stelpars1 = out1['pars'][0,0:nfitparams]
     stelparerr1 = out1['parerr'][0,0:nfitparams]
     vrel1 = out1['pars'][0,nfitparams:]
@@ -3027,7 +3329,8 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     # Initial guesses for all the parameters, nfitparams stellar parameters and Nspec relative RVs
     initpar2 = out1['pars'][0]
     out2, fmodels2 = multifit_lsq_payne(specmlist,modlist,fitparams=fitparams,
-                                        fixparams=fixparams,initpar=initpar2)
+                                        fixparams=fixparams,initpar=initpar2,
+                                        maxvel=maxvel)
     stelpars2 = out2['pars'][0,0:nfitparams]
     stelparerr2 = out2['parerr'][0,0:nfitparams]
     vrel2 = out2['pars'][0,nfitparams:]
@@ -3069,6 +3372,9 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
         totnpix += sp1.npix*sp1.norder
         final['chisq'][i] = chisq
         bmodel.append(m)
+        # Cross-correlation with the best-fitting model
+        ccf = final_ccf(specmlist[i],m,rv=final['vrel'][i])
+        for n in CCF_COLUMNS: final[n][i] = ccf[n][0]
     totchisq = np.sqrt(totchisq/totnpix)
     
     # Average values
@@ -3143,6 +3449,8 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
   
     # How long did this take
     if verbose is True: print('dt = %5.2f sec.' % (time.time()-t0))
+
+    final,bmodel,specmlist = restore_visits(allinfo,good,final,bmodel,specmlist,allspec)
 
     return sumstr, final, bmodel, specmlist
 
@@ -3381,7 +3689,8 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
     return beststr, bestmodel
 
 
-def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol=1e-8):
+def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol=1e-8,
+                   maxvel=1000.0):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -3401,6 +3710,9 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
          Verbose output of the various steps.  This is False by default.
     tol : float, optional
          Relative tolerance at which the fit stops.  Default is 1e-8.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -3443,12 +3755,12 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
     for p in models:
         lbounds[0:3] = np.minimum(lbounds[0:3],np.min(p.ranges,axis=1))
         ubounds[0:3] = np.maximum(ubounds[0:3],np.max(p.ranges,axis=1))
-    lbounds[3] = -1000
-    ubounds[3] = 1000    
+    lbounds[3],ubounds[3] = velocity_range(maxvel)
     bounds = (lbounds, ubounds)
 
     # Make sure RV is in the boundaries
-    initpar[3] = dln.limit(initpar[3],-999,999)
+    margin = np.minimum(1.0,0.1*(ubounds[3]-lbounds[3]))
+    initpar[3] = dln.limit(initpar[3],lbounds[3]+margin,ubounds[3]-margin)
     
     # function to use with curve_fit
     def spec_interp(x,teff,logg,feh,rv):
@@ -3526,7 +3838,7 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
 
 
 def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3),tweak=True,
-                          usepoly=False,polyorder=3,prior=True,verbose=False):
+                          usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0):
     """
     Least-squares Cannon fits from several starting points.  The best solution is kept.
 
@@ -3557,6 +3869,9 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
          Use the weak prior of solution_penalty() to choose the best solution.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -3594,7 +3909,7 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
         #  Use a Gaussian prior on [Fe/H] (young disk population).
         fehprior = hotfehprior if initpar['TEFF'] >= hotteff else None
         return fit_lsq_cannon(fitspec,models,initpar=[initpar[n] for n in names],
-                              fehprior=fehprior,verbose=verbose,tol=tol)
+                              fehprior=fehprior,verbose=verbose,tol=tol,maxvel=maxvel)
 
     return fit_multistart(spec,starts,lsqfit,
                           startmodel=lambda p: models(teff=p['TEFF'],logg=p['LOGG'],feh=p['FE_H'],rv=p['RV']),
@@ -3711,7 +4026,8 @@ def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verb
 
 def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figfile=None,
                cornername=None,retpmodels=False,nthreads=None,notweak=False,tpoly=False,
-               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3),nstarts=4,prior=True):
+               tpolyorder=3,hotteff=8500.0,hotfehprior=(0.0,0.3),nstarts=4,prior=True,
+               maxvel=1000.0):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -3760,6 +4076,9 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     prior : bool, optional
          Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
            fit equally well.  See solution_penalty().  Default is True.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -3835,7 +4154,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
         known = 'TEFF' in uest
         starts = find_starts(specm,getmodel,default_xcorr_samples_cannon(),nstarts=1 if known else nstarts,
                              nvelstarts=0 if 'RV' in uest or nstarts==1 else 4,
-                             metalpoor=not known and nstarts>1,prior=prior,verbose=verbose)
+                             metalpoor=not known and nstarts>1,prior=prior,maxvel=maxvel,verbose=verbose)
     else:
         starts = [{}]
     # Input estimates replace the cross-correlation values
@@ -3851,7 +4170,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     #  discrepant from the best-fit model
     lsout, lsmodel, specm = fit_multistart_cannon(specm,models,starts,hotteff=hotteff,hotfehprior=hotfehprior,
                                                   tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,prior=prior,
-                                                  verbose=verbose)
+                                                  verbose=verbose,maxvel=maxvel)
     lspars = lsout['pars'][0]
     lsperror = lsout['parerr'][0]    
     
@@ -3882,6 +4201,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
         return np.sum(((specm.flux[gdpix]-m.flux[gdpix])/specm.err[gdpix])**2)
     halfwidth = np.clip(10*np.nan_to_num(lsperror[3],nan=1.0),10.0,30.0)
     finerv,finerverr,finechisq,_,_ = fine_rv_grid(rvchisq,lspars[3],halfwidth=halfwidth)
+    finerv = np.clip(finerv,*velocity_range(maxvel))
     finechisq = np.sqrt(finechisq/ngdpix)
     if verbose is True:
         print('Fine grid best RV = %5.2f +/- %5.2f km/s' % (finerv,finerverr))
@@ -3930,7 +4250,8 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
         print('chisq = %5.2f' % fchisq)
     dtype = np.dtype([('vhelio',np.float32),('vrel',np.float32),('vrelerr',np.float32),
                       ('teff',np.float32),('tefferr',np.float32),('logg',np.float32),('loggerr',np.float32),
-                      ('feh',np.float32),('feherr',np.float32),('chisq',np.float32),('bc',np.float32)])
+                      ('feh',np.float32),('feherr',np.float32),('chisq',np.float32),('bc',np.float32)]+
+                     [(n,np.float32) for n in CCF_COLUMNS])
     out = np.zeros(1,dtype=dtype)
     out['vhelio'] = vhelio
     out['vrel'] = fpars[3]
@@ -3943,6 +4264,9 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     out['feherr'] = fperror[2]    
     out['chisq'] = fchisq
     out['bc'] = bc
+    # Cross-correlation with the best-fitting model
+    ccf = final_ccf(specm,fmodel,rv=fpars[3])
+    for n in CCF_COLUMNS: out[n] = ccf[n]
 
     # Make diagnostic figure
     if figfile is not None:
@@ -3965,7 +4289,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     return out, fmodel, specm
     
 
-def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False):
+def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.0):
     """
     Least Squares fitting with forward modeling of multiple spectra simultaneously.
     
@@ -3980,6 +4304,9 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False):
          Initial estimate for [teff, logg, feh, RV], optional.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -4026,12 +4353,12 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False):
         if p is not None:
             lbounds[0:3] = np.minimum(lbounds[0:3],np.min(p.ranges,axis=1))
             ubounds[0:3] = np.maximum(ubounds[0:3],np.max(p.ranges,axis=1))
-    lbounds[3:] = -1000
-    ubounds[3:] = 1000    
+    lbounds[3:],ubounds[3:] = velocity_range(maxvel)
     bounds = (lbounds, ubounds)
 
     # Limit the initial guess RVs
-    initpar[3:] = np.maximum(np.minimum(initpar[3:],950),-950)
+    margin = 0.025*(ubounds[3]-lbounds[3])
+    initpar[3:] = np.clip(initpar[3:],lbounds[3]+margin,ubounds[3]-margin)
     
     # function to use with curve_fit
     def multispec_interp(x,*argv):
@@ -4156,7 +4483,7 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False):
 
 
 def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,verbose=False,
-                    outdir=None,nthreads=None,notweak=False,tpoly=False,tpolyorder=3):
+                    outdir=None,nthreads=None,notweak=False,tpoly=False,tpolyorder=3,maxvel=1000.0):
     """
     This fits a Cannon model to multiple spectra of the same star.
 
@@ -4189,6 +4516,9 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     tpolyorder : int, optional
          Polynomial order to use for continuum tweaking if tpoly=True.
            Default is 3 (cubic).
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -4200,6 +4530,18 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
          List of best-fitting model spectra.
     specmlist : list of Spec1D object
          List of the observed spectrua with discrepant and outlier pixels masked.
+
+    Raises
+    ------
+    ValueError
+         If none of the spectra can be used.  If all individual fits fail, the error of the
+         last one is raised.
+
+    Notes
+    -----
+    If the individual fit of a spectrum fails, there is a warning and the spectrum is only used
+    in the joint fit, like one below the S/N cut.  Spectra with almost no good pixels are left
+    out.  Their results are NaN and their models None.
 
     Example
     -------
@@ -4231,7 +4573,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     # Creating catalog of info on each spectrum
     dt = np.dtype([('filename',str,300),('snr',float),('vhelio',float),('vrel',float),('vrelerr',float),
                    ('teff',float),('tefferr',float),('logg',float),('loggerr',float),('feh',float),
-                   ('feherr',float),('chisq',float),('bc',float)])
+                   ('feherr',float),('chisq',float),('bc',float)]+[(n,float) for n in CCF_COLUMNS])
     info = np.zeros(nspec,dtype=dt)
     for n in dt.names: info[n] = np.nan
     for i,s in enumerate(speclist):
@@ -4241,7 +4583,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     # Make sure some spectra pass the S/N cut
     hisnr, nhisnr = dln.where(info['snr']>snrcut)
     if nhisnr < np.ceil(0.25*nspec):
-        snr = np.flip(np.sort(info['snr']))
+        snr = np.flip(np.sort(np.nan_to_num(info['snr'])))
         snrcut = snr[np.minimum(np.maximum(int(np.ceil(0.25*nspec)),4),nspec-1)]
         if verbose is True:
             print('Lowering S/N cut to %5.1f so at least 25%% of the spectra pass the cut' % snrcut)
@@ -4250,12 +4592,22 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     if verbose is True: print('Step #1: Fitting the individual spectra')
     specmlist = []
     modlist = []
+    good = []          # spectra that can be used
+    error,nfitted = None,0
     for i in range(len(speclist)):
         spec = speclist[i].copy()
         if verbose is True:
             print('Fitting spectrum '+str(i+1))
             print(speclist[i].filename)
+        # Spectra without data cannot be used at all
+        try:
+            sp,bc = prepare_visit(speclist[i])
+        except Exception as e:
+            warnings.warn('Leaving out spectrum %d (%s): %s' % (i+1,speclist[i].filename,e),RuntimeWarning)
+            continue
+        good.append(i)
         # Only do this for spectra with S/N>10 or 15
+        fitted = False
         if spec.snr>snrcut:
             # Save the plot, figure the output figure filename
             figfile = None
@@ -4264,43 +4616,53 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
                 figfile = base+'_dopfit.png'
                 if outdir is not None: figfile = outdir+'/'+figfile
                 if (outdir is None) & (fdir != ''): figfile = fdir+'/'+figfile
-            # Fit the spectrum    
-            out, model, specm, pmodels = fit_cannon(spec,verbose=verbose,mcmc=mcmc,figfile=figfile,
-                                                    retpmodels=True,notweak=notweak,tpoly=tpoly,
-                                                    tpolyorder=tpolyorder)
-            modlist.append(pmodels.copy())
-            del pmodels
-            specmlist.append(specm.copy())
-            del specm
-            info['vhelio'][i] = out['vhelio'][0]
-            info['vrel'][i] = out['vrel'][0]
-            info['vrelerr'][i] = out['vrelerr'][0]
-            info['teff'][i] = out['teff'][0]
-            info['tefferr'][i] = out['tefferr'][0]
-            info['logg'][i] = out['logg'][0]
-            info['loggerr'][i] = out['loggerr'][0]
-            info['feh'][i] = out['feh'][0]
-            info['feherr'][i] = out['feherr'][0]
-            info['chisq'][i] = out['chisq'][0]
-            info['bc'][i] = out['bc'][0]
-        else:
-            if verbose is True:
-                print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))
-            model = cannon.models.copy()
-            model.prepare(speclist[i])
-            modlist.append(model)
-            sp = speclist[i].copy()
-            sp = utils.specprep(sp)   # mask and normalize
-            # Mask outliers
-            sp = utils.maskoutliers(sp)
+            # Fit the spectrum
+            try:
+                out, model, specm, pmodels = fit_cannon(spec,models=None if models is None else models.copy(),
+                                                        verbose=verbose,mcmc=mcmc,figfile=figfile,
+                                                        retpmodels=True,notweak=notweak,tpoly=tpoly,
+                                                        tpolyorder=tpolyorder,maxvel=maxvel)
+                modlist.append(pmodels.copy())
+                del pmodels
+                specmlist.append(specm.copy())
+                del specm
+                info['vhelio'][i] = out['vhelio'][0]
+                info['vrel'][i] = out['vrel'][0]
+                info['vrelerr'][i] = out['vrelerr'][0]
+                info['teff'][i] = out['teff'][0]
+                info['tefferr'][i] = out['tefferr'][0]
+                info['logg'][i] = out['logg'][0]
+                info['loggerr'][i] = out['loggerr'][0]
+                info['feh'][i] = out['feh'][0]
+                info['feherr'][i] = out['feherr'][0]
+                info['chisq'][i] = out['chisq'][0]
+                info['bc'][i] = out['bc'][0]
+                fitted = True
+                nfitted += 1
+            except Exception as e:
+                error = e
+                warnings.warn('The fit of spectrum %d (%s) failed: %s.  It is only used in the joint fit' %
+                              (i+1,speclist[i].filename,e),RuntimeWarning)
+        elif verbose is True:
+            print('Skipping: S/N=%6.1f below threshold of %6.1f.  Loading spectrum and preparing models.' % (spec.snr,snrcut))
+        if not fitted:
+            pmodels = cannon.models.copy() if models is None else models.copy()
+            pmodels.prepare(speclist[i])
+            modlist.append(pmodels)
             specmlist.append(sp)
             # at least need BC
-            if speclist[i].bc is None:
-                info['bc'][i] = speclist[i].barycorr()
-            else:
-                info['bc'][i] = speclist[i].bc
+            info['bc'][i] = bc
         if verbose is True: print(' ')
-        
+    if len(good)==0:
+        raise ValueError('None of the spectra can be used')
+    # If all fits fail then the problem is not a single bad spectrum
+    if error is not None and nfitted==0:
+        raise error
+    # Continue with the good spectra.  The others are added to the output at the end
+    allspec,allinfo = speclist,info
+    speclist,info = [allspec[i] for i in good],info[good]
+    nspec = len(good)
+
     # Step 2) Find weighted stellar parameters
     if verbose is True: print('Step #2: Getting weighted stellar parameters')
     gd, ngd = dln.where(np.isfinite(info['chisq']))
@@ -4359,7 +4721,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     if verbose is True:
         print(' ')
         print('Step #3: Fitting all spectra simultaneously')
-    out1, fmodels1 = multifit_lsq_cannon(specmlist,modlist,initpar1)
+    out1, fmodels1 = multifit_lsq_cannon(specmlist,modlist,initpar1,maxvel=maxvel)
     stelpars1 = out1['pars'][0,0:3]
     stelparerr1 = out1['parerr'][0,0:3]    
     vrel1 = out1['pars'][0,3:]
@@ -4399,7 +4761,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
 
     # Initial guesses for all the parameters, 3 stellar paramters and Nspec relative RVs
     initpar2 = out1['pars'][0]
-    out2, fmodels2 = multifit_lsq_cannon(specmlist,modlist,initpar2)
+    out2, fmodels2 = multifit_lsq_cannon(specmlist,modlist,initpar2,maxvel=maxvel)
     stelpars2 = out2['pars'][0,0:3]
     stelparerr2 = out2['parerr'][0,0:3]    
     vrel2 = out2['pars'][0,3:]
@@ -4439,6 +4801,9 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
         totnpix += sp.npix*sp.norder
         final['chisq'][i] = chisq
         bmodel.append(m)
+        # Cross-correlation with the best-fitting model
+        ccf = final_ccf(specmlist[i],m,rv=final['vrel'][i])
+        for n in CCF_COLUMNS: final[n][i] = ccf[n][0]
     totchisq = np.sqrt(totchisq/totnpix)
         
     # Average values
@@ -4508,6 +4873,8 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     # How long did this take
     if verbose is True: print('dt = %5.2f sec.' % (time.time()-t0))
     
+    final,bmodel,specmlist = restore_visits(allinfo,good,final,bmodel,specmlist,allspec)
+
     return sumstr, final, bmodel, specmlist
 
 
@@ -4518,7 +4885,8 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
 
 def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=False,
         verbose=False,mcmc=False,figfile=None,cornername=None,retpmodels=False,
-        nthreads=None,timestamp=False,notweak=False,tpoly=False,tpolyorder=3,prior=True):
+        nthreads=None,timestamp=False,notweak=False,tpoly=False,tpolyorder=3,prior=True,
+        maxvel=1000.0):
     """
     Fit the spectrum.  Find the best RV and stellar parameters using the Cannon models.
 
@@ -4565,6 +4933,9 @@ def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=Fa
     prior : bool, optional
          Prefer common stars (cooler than 10,000 K, and not very fast) if several solutions
            fit equally well.  See solution_penalty().  Default is True.
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -4598,13 +4969,13 @@ def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=Fa
         out = fit_cannon(spectrum,models=models,estimates=estimates,verbose=verbose,mcmc=mcmc,
                          figfile=figfile,cornername=cornername,retpmodels=retpmodels,
                          nthreads=nthreads,notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,
-                         prior=prior)
+                         prior=prior,maxvel=maxvel)
     # Payne model
     else:
         out = fit_payne(spectrum,model=models,fitparams=fitparams,fixparams=fixparams,
                         estimates=estimates,verbose=verbose,mcmc=mcmc,figfile=figfile,
                         cornername=cornername,nthreads=nthreads,
-                        notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,prior=prior)
+                        notweak=notweak,tpoly=tpoly,tpolyorder=tpolyorder,prior=prior,maxvel=maxvel)
         
     # Breakdown logger
     if timestamp and verbose:
@@ -4615,7 +4986,8 @@ def fit(spectrum,models=None,fitparams=None,fixparams={},estimates=None,payne=Fa
 
 def jointfit(speclist,models=None,fitparams=None,fixparams={},mcmc=False,snrcut=10.0,
              saveplot=False,verbose=False,outdir=None,nthreads=None,payne=False,
-             timestamp=False,notweak=False,tpoly=False,tpolyorder=3):
+             timestamp=False,notweak=False,tpoly=False,tpolyorder=3,
+             maxvel=1000.0):
     """
     This fits a Cannon or Payne model to multiple spectra of the same star.
 
@@ -4657,6 +5029,9 @@ def jointfit(speclist,models=None,fitparams=None,fixparams={},mcmc=False,snrcut=
     tpolyorder : int, optional
          Polynomial order to use for continuum tweaking if tpoly=True.
            Default is 3 (cubic).
+    maxvel : float or list, optional
+         Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
+           the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
 
     Returns
     -------
@@ -4668,6 +5043,12 @@ def jointfit(speclist,models=None,fitparams=None,fixparams={},mcmc=False,snrcut=
          List of best-fitting model spectra.
     specmlist : list of Spec1D object
          List of the observed spectrua with discrepant and outlier pixels masked.
+
+    Notes
+    -----
+    If the individual fit of a spectrum fails, there is a warning and the spectrum is only used
+    in the joint fit, like one below the S/N cut.  Spectra with almost no good pixels are left
+    out.  Their results are NaN and their models None.
 
     Example
     -------
@@ -4692,13 +5073,13 @@ def jointfit(speclist,models=None,fitparams=None,fixparams={},mcmc=False,snrcut=
         out = jointfit_cannon(speclist,models=models,mcmc=mcmc,snrcut=snrcut,
                               saveplot=saveplot,verbose=verbose,outdir=outdir,
                               nthreads=nthreads,notweak=notweak,tpoly=tpoly,
-                              tpolyorder=tpolyorder)
+                              tpolyorder=tpolyorder,maxvel=maxvel)
     # Payne model
     else:
         out = jointfit_payne(speclist,model=models,fitparams=fitparams,fixparams=fixparams,
                              mcmc=mcmc,snrcut=snrcut,saveplot=saveplot,verbose=verbose,
                              outdir=outdir,nthreads=nthreads,notweak=notweak,tpoly=tpoly,
-                             tpolyorder=tpolyorder)
+                             tpolyorder=tpolyorder,maxvel=maxvel)
 
     # Breakdown logger
     if timestamp and verbose:

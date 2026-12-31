@@ -101,6 +101,23 @@ def test_joint_cannon_fit(apvisit, prepared_models):
 
 
 @pytest.mark.slow
+def test_joint_cannon_fit_with_bad_spectrum(apvisit, prepared_models):
+    """A spectrum without data does not stop the joint fit, and the velocity range is used."""
+    vrel = [-40.0, 10.0, 30.0]
+    specs = [make_injected(apvisit, prepared_models, 4700.0, 2.3, -0.4, v, 60, 80+i) for i, v in enumerate(vrel)]
+    for i, s in enumerate(specs):
+        s.bc, s.filename = -vrel[i], 'visit%d.fits' % i
+    specs[1].mask[:] = True
+    specs[1].err[:] = 1e30
+    with pytest.warns(RuntimeWarning, match='Leaving out spectrum 2'):
+        out, final, models, _ = rv.jointfit(specs, maxvel=[-100, 100])
+    np.testing.assert_allclose(final['vrel'][[0, 2]], [-40, 30], atol=0.2)
+    np.testing.assert_allclose(final['xcorr_vrel'][[0, 2]], [-40, 30], atol=1)
+    assert np.isnan(final['vrel'][1]) and models[1] is None
+    assert np.isfinite(out['vhelio'][0])
+
+
+@pytest.mark.slow
 def test_cannon_mcmc(apvisit, prepared_models):
     """The MCMC posterior is centered near the true values."""
     np.random.seed(3)
