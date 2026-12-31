@@ -243,6 +243,47 @@ def test_continuum_stays_positive():
     assert np.all(cont > 0)
 
 
+def test_polynomial_continuum():
+    """The best continuum is found, and the derivatives match numerical ones."""
+    rng = np.random.default_rng(12)
+    x = np.linspace(-1, 1, 400)[:, None]
+    cont = 1+np.array([0.2, -0.1])*x+np.array([-0.1, 0.3])*x**3
+    line = lambda c, w: 1-0.5*np.exp(-0.5*((x-c)/w)**2)*np.ones(2)
+    err = np.full((400, 2), 0.01)
+    err[100:120, 0] = 1e30
+    flux = line(0.1, 0.05)*cont
+    spec = Spec1D(flux.copy(), err=err, wave=np.linspace(5000, 5100, 400)[:, None]+np.array([0, 100.0]),
+                  mask=err > 1e20, lsfsigma=np.ones((400, 2)))
+    spec.flux[100:120, 0] = 50.0    # bad pixels are ignored
+    poly = rv.PolyContinuum(spec)
+    np.testing.assert_allclose(poly.solve(line(0.1, 0.05)), cont, atol=1e-6)
+    # Derivatives at a wrong position, with noise: the gradient of chi-squared has to be right
+    poly.flux = poly.flux+rng.normal(size=flux.shape)*0.01
+    model = lambda p: line(p[0], p[1])*poly.solve(line(p[0], p[1]))
+    chisq = lambda p: np.sum(((poly.flux-model(p))*poly.weight)**2)
+    pars, step = np.array([0.13, 0.06]), 1e-5
+    jac = np.array([(line(*(pars+step*e))-line(*(pars-step*e))).flatten()/(2*step) for e in np.eye(2)]).T
+    jac = poly.project(line(*pars), poly.solve(line(*pars)), jac)
+    resid = ((poly.flux-model(pars))*poly.weight**2).flatten()
+    numerical = [(chisq(pars+step*e)-chisq(pars-step*e))/(2*step) for e in np.eye(2)]
+    np.testing.assert_allclose(-2*resid @ jac, numerical, rtol=1e-3)
+
+
+def test_flatten_continuum():
+    """The original shape of the spectrum is restored, also for spectra without a continuum."""
+    spec = make_spectrum(50, 0.0, 1)
+    original = spec.flux.copy()
+    shape = np.linspace(1, 3, spec.npix)
+    spec.flux, spec.cont = spec.flux/shape, 100*shape
+    flat = rv.flatten_continuum(spec)
+    np.testing.assert_allclose(flat.flux/original, np.median(flat.flux/original), rtol=1e-6)
+    np.testing.assert_allclose(flat.flux*flat.cont, original*100, rtol=1e-6)
+    spec = make_spectrum(50, 0.0, 1)
+    spec.cont = None
+    flat = rv.flatten_continuum(spec)
+    np.testing.assert_allclose(flat.flux*flat.cont, spec.flux, rtol=1e-6)
+
+
 def test_faint_fit_finds_the_velocity():
     """Full Cannon fits of low-resolution optical spectra at S/N 5."""
     from doppler import cannon

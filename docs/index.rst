@@ -55,7 +55,8 @@ The default, multi-step approach using the Cannon is:
    up to four different temperatures that fit well in the previous step, a metal-poor star, and, for faint spectra, up to four
    other velocities.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit is redone, two times.
    Then the best solution is kept.
-   For hot stars (initial Teff >= 8500 K) a Gaussian prior of 0.0 +/- 0.3 is put on [Fe/H]; see :ref:`hotstars`.
+   For hot stars (initial Teff >= 8500 K) a Gaussian prior of 0.0 +/- 0.3 is put on [Fe/H].
+   If the best solution is hotter than 6500 K, the star is fitted again with a polynomial continuum; see :ref:`hotstars`.
 3. Fine grid in RV around the least-squares RV, holding the labels fixed.  The grid half-width is set by the RV uncertainty
    (10-30 km/s) and the minimum is found with a parabola fit (``rv.fine_rv_grid``), so the RV is not quantized to the grid spacing.
 4. Run MCMC (if requested).
@@ -66,6 +67,7 @@ The approach with the Payne is:
 2. Least-squares fitting of the basic Payne labels and RV, starting at up to four different temperatures that fit well in the
    previous step, and other velocities if the spectrum is faint.  This avoids local minima.  For each solution the continuum is tweaked, discrepant pixels are masked and the fit
    is redone, two times.  Then the best solution is kept.  Every label can take any value that the network was trained on.
+   If the best solution is hotter than 6500 K, the star is fitted again with a polynomial continuum; see :ref:`hotstars`.
 3. If abundances of individual elements are requested, fit all labels together.  The elements start at the [Fe/H] and [alpha/H]
    of the previous step.  Tweak the continuum, mask discrepant pixels, and redo the fit.
 4. Fine grid in RV with a parabola fit to the minimum (same as for the Cannon).
@@ -76,6 +78,8 @@ When jointfit is used,
 1. Run regular |Doppler| fit on each spectrum separately.
 2. Find weighted mean of all labels and Vhelio.
 3. Fit all spectra simultaneously determining one set of labels and a separate RV for each spectrum.
+
+Spectra below the S/N cut (``snrcut``) skip step 1.  Their continuum is tweaked with the mean labels before step 3.
 
 If the separate fit of a spectrum fails, there is a warning and the spectrum is only used in step 3.  Spectra with almost no good pixels
 are left out, and their results are NaN.
