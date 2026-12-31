@@ -186,6 +186,316 @@ def tweakcontinuum(spec,model,smlen=None,usepoly=False,polyorder=3,conterr=None)
             
     return spec
 
+# Hot stars have hydrogen lines that are much broader than the bins of the first continuum.
+#  Their continuum is a polynomial that is fitted together with the star, see PolyContinuum
+HOTCONT_TEFF = 6500.0      # K, solutions that are hotter use the polynomial continuum
+HOTCONT_ORDER = 4          # order of the polynomial
+HOTCONT_STARTS = [6800.0,8000.0,9500.0,12000.0,16000.0,25000.0]     # K, starting points
+HOTCONT_TOL = 1e-6          # relative tolerance of the last fit, much smaller than the noise
+HOTCONT_MAXRATIO = 1.25    # not used if the reduced chi is larger than before by more than this
+
+
+def flatten_continuum(spec):
+    """
+    Undo the normalization of a spectrum, and only divide each order by its median.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The normalized spectrum.  If it does not have a continuum (it was already normalized
+         when it was read), then the flux is used as it is.
+
+    Returns
+    -------
+    flat : Spec1D object
+         Copy with the original shape of the continuum.  The input is not changed.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         flat = flatten_continuum(spec)
+
+    """
+    flat = spec.copy()
+    if flat._cont is None:
+        flat.cont = np.ones(flat.flux.shape,float)
+    cont = np.array(flat.cont,float)
+    for i in range(flat.norder):
+        ind = slice(None) if flat.norder==1 else (slice(None),i)
+        flux = flat.flux[ind]*cont[ind]
+        good = np.isfinite(flux) & (flat.err[ind] < 1e20) & (flat.err[ind] > 0)
+        scale = np.median(flux[good]) if np.sum(good)>0 else 1.0
+        if not np.isfinite(scale) or scale <= 0: scale = 1.0
+        flat.flux[ind] = flux/scale
+        # Masked pixels keep their very large error
+        flat.err[ind] = np.where(flat.err[ind] < 1e20,flat.err[ind]*cont[ind]/scale,flat.err[ind])
+        cont[ind] = scale
+    flat.cont = cont
+    return flat
+
+
+class PolyContinuum:
+    """
+    Polynomial continuum for each order, solved for any model spectrum.
+
+    The best coefficients for a model are a linear least-squares problem.  With this, a fit
+    of the stellar parameters does not depend on a first guess of the continuum
+    ("variable projection").
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum, e.g. from flatten_continuum().
+    order : int, optional
+         Order of the polynomials.  Default is HOTCONT_ORDER.
+
+    Example
+    -------
+
+    .. code-block:: python
+
+         poly = PolyContinuum(flatten_continuum(spec))
+         flux = model.flux*poly.solve(model.flux)
+
+    """
+
+    def __init__(self,spec,order=HOTCONT_ORDER):
+        self.shape = spec.flux.shape
+        self.npix,self.norder = spec.npix,spec.norder
+        flux = np.array(spec.flux,float).reshape(self.npix,self.norder)
+        err = np.array(spec.err,float).reshape(self.npix,self.norder)
+        good = np.isfinite(flux) & np.isfinite(err) & (err>0) & (err<1e20)
+        if spec.mask is not None: good &= ~spec.mask.reshape(self.npix,self.norder)
+        self.weight = np.zeros(flux.shape,float)     # 1/err, zero for bad pixels
+        self.weight[good] = 1/err[good]
+        self.flux = np.where(good,flux,0.0)
+        self.basis = np.polynomial.legendre.legvander(np.linspace(-1,1,self.npix),order)
+
+    def solve(self,mflux):
+        """
+        Best polynomials for a model.
+
+        Parameters
+        ----------
+        mflux : numpy array
+             Flux of the normalized model, in the shape of the spectrum.
+
+        Returns
+        -------
+        cont : numpy array
+             The continuum, in the same shape.
+        """
+        mflux = np.nan_to_num(np.array(mflux,float).reshape(self.npix,self.norder))
+        cont = np.ones(mflux.shape,float)
+        for i in range(self.norder):
+            wt = self.weight[:,i]
+            if np.sum(wt>0) <= 2*self.basis.shape[1]: continue
+            design = self.basis*(mflux[:,i]*wt)[:,None]
+            coef = np.linalg.lstsq(design,self.flux[:,i]*wt,rcond=None)[0]
+            cont[:,i] = self.basis @ coef
+        return cont.reshape(self.shape)
+
+    def project(self,mflux,cont,jac):
+        """
+        Derivatives of the model times its best continuum.
+
+        Parameters
+        ----------
+        mflux : numpy array
+             Flux of the normalized model, in the shape of the spectrum.
+        cont : numpy array
+             Output of solve() for the model.
+        jac : numpy array
+             Derivatives of the normalized model.  The first axis is the flattened
+             spectrum and the second one is the parameter.
+
+        Returns
+        -------
+        newjac : numpy array
+             The derivatives, in the same shape.  Changes that the continuum can take up
+             are removed (Kaufman's approximation).  Zero for bad pixels.
+        """
+        npar = jac.shape[1]
+        mflux = np.nan_to_num(np.array(mflux,float).reshape(self.npix,self.norder))
+        cont = cont.reshape(self.npix,self.norder)
+        jac = np.nan_to_num(jac.reshape(self.npix,self.norder,npar))
+        newjac = np.zeros(jac.shape,float)
+        for i in range(self.norder):
+            wt = self.weight[:,i]
+            good = wt>0
+            wjac = jac[good,i,:]*(cont[good,i]*wt[good])[:,None]
+            if np.sum(good) > 2*self.basis.shape[1]:
+                q,_ = np.linalg.qr(self.basis[good]*(mflux[good,i]*wt[good])[:,None])
+                wjac = wjac-q @ (q.T @ wjac)
+            newjac[good,i,:] = wjac/wt[good][:,None]
+        return newjac.reshape(-1,npar)
+
+
+def apply_polycontinuum(spec,model,order=HOTCONT_ORDER):
+    """
+    Divide a spectrum by the polynomial continuum that fits best with a model.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+         The observed spectrum, e.g. from flatten_continuum().
+    model : Spec1D object
+         Normalized model spectrum on the same wavelengths.
+    order : int, optional
+         Order of the polynomials.  Default is HOTCONT_ORDER.
+
+    Returns
+    -------
+    newspec : Spec1D object
+         Copy of the spectrum with the new continuum.  Its attribute `contorder` is the
+         order of the polynomial.
+    """
+    newspec = spec.copy()
+    cont = np.maximum(PolyContinuum(spec,order).solve(model.flux),0.01)
+    newspec.flux = newspec.flux/cont
+    newspec.err = np.where(newspec.err < 1e20,newspec.err/cont,newspec.err)
+    newspec.cont = newspec.cont*cont
+    newspec.contorder = order
+    return newspec
+
+
+def mask_flattened(flat,model,order=HOTCONT_ORDER,verbose=False):
+    """
+    Mask discrepant pixels in a spectrum that is not normalized.
+
+    Parameters
+    ----------
+    flat : Spec1D object
+         The observed spectrum from flatten_continuum().
+    model : Spec1D object
+         The best-fitting model, normalized.
+    order : int, optional
+         Order of the polynomial continuum.  Default is HOTCONT_ORDER.
+    verbose : bool, optional
+         Verbose output.  Default is False.
+
+    Returns
+    -------
+    newflat : Spec1D object
+         Copy with more masked pixels.  The continuum is not changed.
+    """
+    masked = utils.maskdiscrepant(apply_polycontinuum(flat,model,order),model,verbose=verbose)
+    newflat = flat.copy()
+    newflat.err = np.where(masked.err < 1e20,newflat.err,1e30)
+    newflat.mask = masked.mask.copy()
+    return newflat
+
+
+def add_polycontinuum(func,jac,speclist,order=HOTCONT_ORDER):
+    """
+    Multiply the models of several spectra by their best polynomial continuum.
+
+    Parameters
+    ----------
+    func : function
+         Model of all spectra in one array, in the form curve_fit needs.  The spectra are
+         flattened order by order.
+    jac : function
+         Derivatives of `func`.
+    speclist : list of Spec1D objects
+         The observed spectra.
+    order : int, optional
+         Order of the polynomials.  Default is HOTCONT_ORDER.
+
+    Returns
+    -------
+    newfunc : function
+         The models times the continuum.
+    newjac : function
+         Derivatives of `newfunc`.
+    """
+    polys = [PolyContinuum(s,order) for s in speclist]
+    first = np.r_[0,np.cumsum([p.npix*p.norder for p in polys])]
+
+    def split(flux):
+        """Fluxes of the individual spectra, with the wavelength on the first axis."""
+        return [flux[first[i]:first[i+1]].reshape(p.norder,p.npix).T for i,p in enumerate(polys)]
+
+    def newfunc(x,*pars):
+        """Models times their best continuum."""
+        flux = func(x,*pars)
+        # The models do not cover these parameters
+        if np.max(flux)>1000: return flux
+        return np.concatenate([(m*p.solve(m).reshape(m.shape)).T.flatten() for p,m in zip(polys,split(flux))])
+
+    def newjac(x,*pars):
+        """Derivatives of newfunc()."""
+        flux,dflux = func(x,*pars),jac(x,*pars)
+        npar = dflux.shape[1]
+        out = np.zeros(dflux.shape,float)
+        for i,(p,m) in enumerate(zip(polys,split(flux))):
+            ind = slice(first[i],first[i+1])
+            d = dflux[ind].reshape(p.norder,p.npix,npar).transpose(1,0,2).reshape(-1,npar)
+            d = p.project(m,p.solve(m),d)
+            out[ind] = d.reshape(p.npix,p.norder,npar).transpose(1,0,2).reshape(-1,npar)
+        return out
+
+    return newfunc,newjac
+
+
+def joint_continuum(speclist,specmlist,fitted,teff,startmodel,tweak=True,usepoly=False,polyorder=3,
+                    verbose=False):
+    """
+    Get the spectra ready for the first joint fit.
+
+    Parameters
+    ----------
+    speclist : list of Spec1D objects
+         The original spectra.
+    specmlist : list of Spec1D objects
+         The normalized and masked spectra, from the individual fits if there was one.
+    fitted : numpy array of bool
+         True for the spectra with an individual fit.
+    teff : float
+         Mean temperature of the individual fits (K).
+    startmodel : function
+         Returns the model of the mean parameters for the spectrum with a given index.
+    tweak : bool, optional
+         Correct the continuum.  Default is True.
+    usepoly : bool, optional
+         Use a polynomial to tweak the continuum.  See tweakcontinuum().  Default is False.
+    polyorder : int, optional
+         Order of the polynomial.  Default is 3.
+    verbose : bool, optional
+         Verbose output.  Default is False.
+
+    Returns
+    -------
+    newlist : list of Spec1D objects
+         The spectra for the joint fit.
+    contorder : int
+         Order of the polynomial continuum for hot stars.  None for other stars.
+
+    Notes
+    -----
+    The individual fits correct the continuum.  Without this, the continuum of a faint
+    spectrum is too high, and the joint fit would get wrong stellar parameters from it.  So
+    spectra without an individual fit are corrected with the mean parameters.
+    """
+    if not tweak or not np.any(fitted): return specmlist,None
+    ishot = [getattr(s,'contorder',None) is not None for s,f in zip(specmlist,fitted) if f]
+    hot = teff >= HOTCONT_TEFF and np.mean(ishot) >= 0.5
+    newlist = []
+    for i,specm in enumerate(specmlist):
+        if not hot and fitted[i]:
+            newlist.append(specm)
+            continue
+        model = startmodel(i)
+        if hot:
+            flat = flatten_continuum(prepare_visit(speclist[i])[0])
+            newlist.append(flat if model is None else mask_flattened(flat,model,verbose=verbose))
+        else:
+            newlist.append(tweakcontinuum(specm,model,usepoly=usepoly,polyorder=polyorder))
+    return newlist,HOTCONT_ORDER if hot else None
+
+
 def specfigure(figfile,spec,fmodel,out,annotlabels=None,original=None,verbose=True,figsize=10,ispayne=False):
     """
     Make diagnostic figure.
@@ -1809,7 +2119,7 @@ def move_inside_bounds(pars,bounds):
 
 
 def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbose=False,tol=1e-8,
-                  maxvel=1000.0):
+                  maxvel=1000.0,contorder=None):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -1839,6 +2149,9 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    contorder : int, optional
+         Multiply the model by a polynomial continuum of this order that is solved for each
+           model.  See PolyContinuum.  By default the spectrum has to be normalized already.
 
     Returns
     -------
@@ -1920,9 +2233,24 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
         bounds[0][rvind],bounds[1][rvind] = velocity_range(maxvel)
     allinitpar = move_inside_bounds(allinitpar,bounds)
         
+    # Multiply the models by the best polynomial continuum
+    func,jac = sp.model,sp.jac
+    if contorder is not None:
+        poly = PolyContinuum(spec,contorder)
+
+        def func(x,*pars):
+            """Model times its best continuum, in the form curve_fit needs."""
+            mflux = sp.model(x,*pars)
+            return mflux*poly.solve(mflux).flatten()
+
+        def jac(x,*pars):
+            """Derivatives of func()."""
+            mflux = sp.model(x,*pars)
+            return poly.project(mflux,poly.solve(mflux),np.asarray(sp.jac(x,*pars)))
+
     # Use curve_fit
-    lspars, lscov = curve_fit(sp.model,spec.wave.flatten(),spec.flux.flatten(),ftol=tol,xtol=tol,
-                              sigma=spec.err.flatten(),p0=allinitpar,bounds=bounds,jac=sp.jac)
+    lspars, lscov = curve_fit(func,spec.wave.flatten(),spec.flux.flatten(),ftol=tol,xtol=tol,
+                              sigma=spec.err.flatten(),p0=allinitpar,bounds=bounds,jac=jac)
     #print(sp.nfev,sp.njac)
     
     # If it hits a boundary then the solution won't change much compared to initpar
@@ -1943,7 +2271,8 @@ def fit_lsq_payne(spec,model=None,initpar=None,fitparams=None,fixparams={},verbo
     bestlabels = model.mklabels(dict(zip(all_labels,all_pars)))    
     lsmodel = model(bestlabels)
     
-    lschisq = np.sqrt(np.sum(((spec.flux-lsmodel.flux)/spec.err)**2)/(spec.npix*spec.norder))
+    bestflux = lsmodel.flux if contorder is None else lsmodel.flux*poly.solve(lsmodel.flux)
+    lschisq = np.sqrt(np.sum(((spec.flux-bestflux)/spec.err)**2)/(spec.npix*spec.norder))
     if verbose is True: print('chisq = %5.2f' % lschisq)
 
     # Put it into the output structure
@@ -2218,7 +2547,7 @@ def _parabola_offset(y,k):
 
 
 def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=False,polyorder=3,
-                   prior=True,verbose=False):
+                   prior=True,verbose=False,hotcont=False):
     """
     Least-squares fits from several starting points.  The best solution is kept.
 
@@ -2233,7 +2562,8 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
     lsqfit : function
          Does one least-squares fit.  It is called with the spectrum, a dictionary of
          initial parameters and the relative tolerance, and returns the output structure
-         and the best-fitting model spectrum.
+         and the best-fitting model spectrum.  With hotcont=True, it also needs the
+         keyword `contorder` of fit_lsq_cannon().
     startmodel : function
          Returns the model spectrum (Spec1D object) for a dictionary of parameters.
     getpars : function
@@ -2250,6 +2580,10 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
          fits themselves do not use it.  Default is True.
     verbose : bool, optional
          Verbose output of the various steps.  This is False by default.
+    hotcont : bool, optional
+         If the best solution is hotter than HOTCONT_TEFF, then fit the star again with a
+         polynomial continuum, also from other temperatures.  This needs tweak=True.
+         Default is False.
 
     Returns
     -------
@@ -2277,6 +2611,11 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
     most cool stars, but for hot stars it can remove part of the broad hydrogen lines.
     So it is only used if its `chisq` is lower by more than 0.1%, or less for faint
     spectra, where the noise is larger than the errors of the models.
+
+    The first continuum follows part of the broad hydrogen lines of hot stars, and tweaking
+    does not undo this.  The lines are then too weak, which gives a temperature that is too
+    high and a wrong velocity.  With hotcont=True, these stars are fitted again with the
+    original shape of the spectrum and a polynomial continuum that is solved for each model.
     """
     print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging
 
@@ -2364,6 +2703,53 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
             set_chisq(cands)
 
     best = min(cands,key=lambda c: c['chisq'])
+
+    # Hot stars: fit the star and a polynomial continuum together
+    if tweak and hotcont and best['pars'].get('TEFF',0.0) >= HOTCONT_TEFF:
+        if verbose: print('Hot star.  Fitting again with a polynomial continuum')
+        flat = flatten_continuum(spec)
+
+        def hotfit(start,fitspec,tol):
+            """Fit with a polynomial continuum.  Returns the solution like refit()."""
+            out,bmodel = lsqfit(fitspec,start,tol,contorder=HOTCONT_ORDER)
+            return {'out':out,'model':bmodel,'spec':apply_polycontinuum(fitspec,bmodel),
+                    'pretweaked':False,'pars':getpars(out)}
+
+        hotstarts = [dict(best['pars'])]
+        for teff in HOTCONT_STARTS:
+            start = dict(best['pars'],TEFF=teff)
+            for name in start:
+                if name=='LOGG': start[name] = 4.0
+                if name.endswith('_H'): start[name] = -0.3
+            hotstarts.append(start)
+        hotcands = []
+        for start in hotstarts:
+            try:
+                hotcands.append(hotfit(start,flat,roughtol))
+            except RuntimeError as e:
+                if verbose: print('Fit failed: '+str(e))
+        if len(hotcands)>0:
+            set_chisq(hotcands)
+            lowest = min(c['chisq'] for c in hotcands)
+            newcands,pars = [],[]
+            for cand in sorted(hotcands,key=lambda c: c['chisq']):
+                # Many starts end at the same solution
+                key = [cand['pars'].get('TEFF',0.0)/20,cand['pars'].get('RV',0.0)]
+                if cand['chisq'] > 1.05*lowest or any(np.max(np.abs(np.subtract(key,p)))<1 for p in pars): continue
+                pars.append(key)
+                newflat = mask_flattened(flat,cand['model'],verbose=verbose)
+                try:
+                    newcands.append(hotfit(cand['pars'],newflat,HOTCONT_TOL))
+                except RuntimeError as e:
+                    if verbose: print('Fit failed: '+str(e))
+            if len(newcands)>0:
+                set_chisq(newcands)
+                hotbest = min(newcands,key=lambda c: c['chisq'])
+                # Spectra with a continuum that is not a polynomial keep the first solution
+                if hotbest['chisq'] <= HOTCONT_MAXRATIO*best['chisq']:
+                    best = hotbest
+                elif verbose:
+                    print('The polynomial continuum does not fit.  Keeping the first solution')
     if verbose and len(cands)>1:
         pars = getpars(best['out'])
         print('Best of %d solutions:' % len(cands))
@@ -2372,7 +2758,7 @@ def fit_multistart(spec,starts,lsqfit,startmodel,getpars,tweak=True,usepoly=Fals
 
 
 def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=True,
-                         usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0):
+                         usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0,hotcont=True):
     """
     Least-squares fits from several starting points.  The best solution is kept.
 
@@ -2407,6 +2793,8 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    hotcont : bool, optional
+         Fit hot stars with a polynomial continuum.  See fit_multistart().  Default is True.
 
     Returns
     -------
@@ -2435,15 +2823,16 @@ def fit_multistart_payne(spec,model,starts,fitparams=None,fixparams={},tweak=Tru
                                                                {'TEFF':9000,'LOGG':4.0,'FE_H':0.0,'RV':12.0}])
 
     """
-    def lsqfit(fitspec,initpar,tol):
+    def lsqfit(fitspec,initpar,tol,contorder=None):
         """Run fit_lsq_payne().  See fit_multistart()."""
         return fit_lsq_payne(fitspec,model,initpar=initpar,fitparams=fitparams,
-                             fixparams=fixparams,verbose=verbose,tol=tol,maxvel=maxvel)
+                             fixparams=fixparams,verbose=verbose,tol=tol,maxvel=maxvel,contorder=contorder)
 
     return fit_multistart(spec,[start | fixparams for start in starts],lsqfit,
                           startmodel=lambda pars: model(model.mklabels(pars)),
                           getpars=lambda out: dict(zip(out['labels'][0],out['pars'][0])),
-                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose)
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose,
+                          hotcont=hotcont)
 
 
 def mcmc_delta_payne(labels):
@@ -2781,9 +3170,12 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
         initpar = dict(zip(basicparams,lsout['pars'][0]))
         if estimates is not None:    # the basic fit has no estimates of these
             initpar.update({k:uest[k] for k in ukeys if k in fitparams and k not in basicparams})
+        contorder = getattr(specm,'contorder',None)
         lsout, lsmodel = fit_lsq_payne(specm,model,initpar=initpar,fitparams=fitparams,
-                                       fixparams=fixparams,verbose=verbose,maxvel=maxvel)
-        if notweak is False:
+                                       fixparams=fixparams,verbose=verbose,maxvel=maxvel,contorder=contorder)
+        if contorder is not None:
+            specm = apply_polycontinuum(specm,lsmodel,contorder)
+        elif notweak is False:
             specm = tweakcontinuum(specm,lsmodel,**tweakpars)
             specm = utils.maskdiscrepant(specm,lsmodel,verbose=verbose)
             lsout, lsmodel = fit_lsq_payne(specm,model,initpar=dict(zip(fitparams,lsout['pars'][0])),
@@ -2910,7 +3302,7 @@ def fit_payne(spectrum,model=None,fitparams=None,fixparams={},estimates=None,
     return out, fmodel, specm
 
 
-def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None,verbose=False,maxvel=1000.0):
+def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None,verbose=False,maxvel=1000.0,contorder=None):
     """
     Least Squares fitting with forward modeling of multiple spectra simultaneously.
     
@@ -2933,6 +3325,9 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    contorder : int, optional
+         Multiply the model by a polynomial continuum of this order that is solved for each
+           model.  See PolyContinuum.  By default the spectrum has to be normalized already.
 
     Returns
     -------
@@ -3001,7 +3396,10 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
         cnt += npx
 
     # We are fitting nfitparams stellar parameters and Nspec relative RVs    
-    lspars, lscov = curve_fit(spfitter.model, wave, flux, sigma=err, p0=initpar, bounds=bounds, jac=spfitter.jac)    
+    func,jac = spfitter.model,spfitter.jac
+    if contorder is not None:
+        func,jac = add_polycontinuum(func,jac,speclist,contorder)
+    lspars, lscov = curve_fit(func, wave, flux, sigma=err, p0=initpar, bounds=bounds, jac=jac)
   
     # If it hits a boundary then the solution won't chance much compared to initpar
     # setting absolute_sigma=True gives crazy low lsperror values
@@ -3011,7 +3409,7 @@ def multifit_lsq_payne(speclist,modlist,fitparams=None,fixparams={},initpar=None
         print('Least Squares labels and RVs:')
         parnames = fitparams.copy()+list('RV'+np.char.array((np.arange(nspec)+1).astype(str)))
         printpars(lspars,lsperror,names=parnames)
-    lsmodel = spfitter.model(wave,*lspars)
+    lsmodel = func(wave,*lspars)
     lschisq = np.sqrt(np.sum(((flux-lsmodel)/err)**2)/len(lsmodel))
     if verbose is True: print('chisq = %5.2f' % lschisq)
 
@@ -3281,9 +3679,17 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     if verbose is True:
         print(' ')
         print('Step #3: Fitting all spectra simultaneously')
+    # Correct the continuum of the spectra without an individual fit, and of hot stars
+    def startmodel(i):
+        """Model of the mean parameters for one spectrum."""
+        pars = dict(zip(fitparams+['RV'],list(initpar1[:nfitparams])+[initpar1[nfitparams+i]])) | fixparams
+        return modlist[i](modlist[i].mklabels(pars))
+    startteff = dict(zip(fitparams,wtpars)).get('TEFF',fixparams.get('TEFF',0.0))
+    specmlist,contorder = joint_continuum(speclist,specmlist,np.isfinite(info['chisq']),startteff,startmodel,
+                                          tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,verbose=verbose)
     out1, fmodels1 = multifit_lsq_payne(specmlist,modlist,fitparams=fitparams,
                                         fixparams=fixparams,initpar=initpar1,
-                                        maxvel=maxvel)
+                                        maxvel=maxvel,contorder=contorder)
     stelpars1 = out1['pars'][0,0:nfitparams]
     stelparerr1 = out1['parerr'][0,0:nfitparams]
     vrel1 = out1['pars'][0,nfitparams:]
@@ -3313,6 +3719,10 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
             model1 = modlist[i]
             labels1 = model1.mklabels(parinput1)
             bestm = model1(labels1)
+            # The polynomial continuum of hot stars is part of the fit
+            if contorder is not None:
+                specmlist[i] = mask_flattened(spm,bestm,contorder,verbose=verbose)
+                continue
             # Tweak the continuum normalization
             spm = tweakcontinuum(spm,bestm,usepoly=tpoly,polyorder=tpolyorder)
             # Mask out very discrepant pixels when compared to the best-fit model
@@ -3330,7 +3740,7 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
     initpar2 = out1['pars'][0]
     out2, fmodels2 = multifit_lsq_payne(specmlist,modlist,fitparams=fitparams,
                                         fixparams=fixparams,initpar=initpar2,
-                                        maxvel=maxvel)
+                                        maxvel=maxvel,contorder=contorder)
     stelpars2 = out2['pars'][0,0:nfitparams]
     stelparerr2 = out2['parerr'][0,0:nfitparams]
     vrel2 = out2['pars'][0,nfitparams:]
@@ -3367,6 +3777,8 @@ def jointfit_payne(speclist,model=None,fitparams=None,fixparams={},mcmc=False,sn
         labels1 = model1.mklabels(parinput1)
         m = model1(labels1)
         sp1 = specmlist[i]
+        if contorder is not None:
+            sp1 = specmlist[i] = apply_polycontinuum(sp1,m,contorder)
         chisq = np.sqrt(np.sum(((sp1.flux-m.flux)/sp1.err)**2)/(sp1.npix*sp1.norder))
         totchisq += np.sum(((sp1.flux-m.flux)/sp1.err)**2)
         totnpix += sp1.npix*sp1.norder
@@ -3690,7 +4102,7 @@ def fit_xcorrgrid_cannon(spec,models=None,samples=None,verbose=False,maxvel=1000
 
 
 def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol=1e-8,
-                   maxvel=1000.0):
+                   maxvel=1000.0,contorder=None):
     """
     Least Squares fitting with forward modeling of the spectrum.
     
@@ -3713,6 +4125,9 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    contorder : int, optional
+         Multiply the model by a polynomial continuum of this order that is solved for each
+           model.  See PolyContinuum.  By default the spectrum has to be normalized already.
 
     Returns
     -------
@@ -3762,6 +4177,8 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
     margin = np.minimum(1.0,0.1*(ubounds[3]-lbounds[3]))
     initpar[3] = dln.limit(initpar[3],lbounds[3]+margin,ubounds[3]-margin)
     
+    if contorder is not None: poly = PolyContinuum(spec,contorder)
+
     # function to use with curve_fit
     def spec_interp(x,teff,logg,feh,rv):
         """
@@ -3791,6 +4208,8 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
         m = models(teff=teff,logg=logg,feh=feh,rv=rv)
         if m is None:
             flux = np.zeros(spec.flux.size,float)+1e30
+        elif contorder is not None:
+            flux = (m.flux*poly.solve(m.flux)).flatten()
         else:
             flux = m.flux.flatten()
         # The [Fe/H] prior is added as one extra "data point"
@@ -3823,7 +4242,8 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
         print('Least Squares RV and stellar parameters:')
         printpars(lspars)
     lsmodel = models(teff=lspars[0],logg=lspars[1],feh=lspars[2],rv=lspars[3])
-    lschisq = np.sqrt(np.sum(((spec.flux-lsmodel.flux)/spec.err)**2)/(spec.npix*spec.norder))
+    bestflux = lsmodel.flux if contorder is None else lsmodel.flux*poly.solve(lsmodel.flux)
+    lschisq = np.sqrt(np.sum(((spec.flux-bestflux)/spec.err)**2)/(spec.npix*spec.norder))
     if verbose is True: print('chisq = %5.2f' % lschisq)
 
     # Put it into the output structure
@@ -3838,7 +4258,7 @@ def fit_lsq_cannon(spec,models=None,initpar=None,fehprior=None,verbose=False,tol
 
 
 def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3),tweak=True,
-                          usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0):
+                          usepoly=False,polyorder=3,prior=True,verbose=False,maxvel=1000.0,hotcont=True):
     """
     Least-squares Cannon fits from several starting points.  The best solution is kept.
 
@@ -3872,6 +4292,8 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    hotcont : bool, optional
+         Fit hot stars with a polynomial continuum.  See fit_multistart().  Default is True.
 
     Returns
     -------
@@ -3903,18 +4325,19 @@ def fit_multistart_cannon(spec,models,starts,hotteff=8500.0,hotfehprior=(0.0,0.3
     """
     names = ['TEFF','LOGG','FE_H','RV']
 
-    def lsqfit(fitspec,initpar,tol):
+    def lsqfit(fitspec,initpar,tol,contorder=None):
         """Run fit_lsq_cannon(), with the [Fe/H] prior for hot stars.  See fit_multistart()."""
         # Hot stars: few metal lines, so [Fe/H] is degenerate with the RV.
         #  Use a Gaussian prior on [Fe/H] (young disk population).
         fehprior = hotfehprior if initpar['TEFF'] >= hotteff else None
         return fit_lsq_cannon(fitspec,models,initpar=[initpar[n] for n in names],
-                              fehprior=fehprior,verbose=verbose,tol=tol,maxvel=maxvel)
+                              fehprior=fehprior,verbose=verbose,tol=tol,maxvel=maxvel,contorder=contorder)
 
     return fit_multistart(spec,starts,lsqfit,
                           startmodel=lambda p: models(teff=p['TEFF'],logg=p['LOGG'],feh=p['FE_H'],rv=p['RV']),
                           getpars=lambda out: dict(zip(names,out['pars'][0])),
-                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose)
+                          tweak=tweak,usepoly=usepoly,polyorder=polyorder,prior=prior,verbose=verbose,
+                          hotcont=hotcont)
 
 
 def fit_mcmc_cannon(spec,models=None,initpar=None,steps=100,cornername=None,verbose=False):
@@ -4289,7 +4712,7 @@ def fit_cannon(spectrum,models=None,estimates=None,verbose=False,mcmc=False,figf
     return out, fmodel, specm
     
 
-def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.0):
+def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.0,contorder=None):
     """
     Least Squares fitting with forward modeling of multiple spectra simultaneously.
     
@@ -4307,6 +4730,9 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.
     maxvel : float or list, optional
          Range of velocities (km/s, not corrected to the barycenter) to search and fit.  Either
            the largest absolute velocity or [lowest, highest].  Default is 1000 km/s.
+    contorder : int, optional
+         Multiply the model by a polynomial continuum of this order that is solved for each
+           model.  See PolyContinuum.  By default the spectrum has to be normalized already.
 
     Returns
     -------
@@ -4457,7 +4883,10 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.
     # Use curve_fit
     diff_step = np.zeros(npar,float)
     diff_step[:] = 0.02
-    lspars, lscov = curve_fit(multispec_interp, wave, flux, sigma=err, p0=initpar, bounds=bounds, jac=multispec_interp_jac)
+    func,jac = multispec_interp,multispec_interp_jac
+    if contorder is not None:
+        func,jac = add_polycontinuum(func,jac,speclist,contorder)
+    lspars, lscov = curve_fit(func, wave, flux, sigma=err, p0=initpar, bounds=bounds, jac=jac)
     #lspars, lscov = curve_fit(multispec_interp, wave, flux, sigma=err, p0=initpar, bounds=bounds, diff_step=diff_step)    
     #lspars, lscov = curve_fit(multispec_interp, wave, flux, sigma=err, p0=initpar, bounds=bounds)    
     # If it hits a boundary then the solution won't chance much compared to initpar
@@ -4467,7 +4896,7 @@ def multifit_lsq_cannon(speclist,modlist,initpar=None,verbose=False,maxvel=1000.
     if verbose is True:
         print('Least Squares RV and stellar parameters:')
         printpars(lspars)
-    lsmodel = multispec_interp(wave,*lspars)
+    lsmodel = func(wave,*lspars)
     lschisq = np.sqrt(np.sum(((flux-lsmodel)/err)**2)/len(lsmodel))
     if verbose is True: print('chisq = %5.2f' % lschisq)
 
@@ -4721,7 +5150,11 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     if verbose is True:
         print(' ')
         print('Step #3: Fitting all spectra simultaneously')
-    out1, fmodels1 = multifit_lsq_cannon(specmlist,modlist,initpar1,maxvel=maxvel)
+    # Correct the continuum of the spectra without an individual fit, and of hot stars
+    specmlist,contorder = joint_continuum(speclist,specmlist,np.isfinite(info['chisq']),wtpars[0],
+                                          lambda i: modlist[i](initpar1[0:3],rv=initpar1[3+i]),
+                                          tweak=not notweak,usepoly=tpoly,polyorder=tpolyorder,verbose=verbose)
+    out1, fmodels1 = multifit_lsq_cannon(specmlist,modlist,initpar1,maxvel=maxvel,contorder=contorder)
     stelpars1 = out1['pars'][0,0:3]
     stelparerr1 = out1['parerr'][0,0:3]    
     vrel1 = out1['pars'][0,3:]
@@ -4745,6 +5178,10 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
     if notweak is False:
         for i,spm in enumerate(specmlist):
             bestm = modlist[i](stelpars1,rv=vrel1[i])
+            # The polynomial continuum of hot stars is part of the fit
+            if contorder is not None:
+                specmlist[i] = mask_flattened(spm,bestm,contorder,verbose=verbose)
+                continue
             # Tweak the continuum normalization
             spm = tweakcontinuum(spm,bestm,usepoly=tpoly,polyorder=tpolyorder)
             # Mask out very discrepant pixels when compared to the best-fit model
@@ -4761,7 +5198,7 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
 
     # Initial guesses for all the parameters, 3 stellar paramters and Nspec relative RVs
     initpar2 = out1['pars'][0]
-    out2, fmodels2 = multifit_lsq_cannon(specmlist,modlist,initpar2,maxvel=maxvel)
+    out2, fmodels2 = multifit_lsq_cannon(specmlist,modlist,initpar2,maxvel=maxvel,contorder=contorder)
     stelpars2 = out2['pars'][0,0:3]
     stelparerr2 = out2['parerr'][0,0:3]    
     vrel2 = out2['pars'][0,3:]
@@ -4796,6 +5233,8 @@ def jointfit_cannon(speclist,models=None,mcmc=False,snrcut=10.0,saveplot=False,v
         vr1 = final['vrel'][i]
         sp = specmlist[i]
         m = modlist[i](pars1,rv=vr1)
+        if contorder is not None:
+            sp = specmlist[i] = apply_polycontinuum(sp,m,contorder)
         chisq = np.sqrt(np.sum(((sp.flux-m.flux)/sp.err)**2)/(sp.npix*sp.norder))
         totchisq += np.sum(((sp.flux-m.flux)/sp.err)**2)
         totnpix += sp.npix*sp.norder

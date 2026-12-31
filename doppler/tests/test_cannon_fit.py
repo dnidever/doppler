@@ -101,6 +101,85 @@ def test_joint_cannon_fit(apvisit, prepared_models):
 
 
 @pytest.mark.slow
+def test_joint_fit_of_faint_spectra(apvisit, prepared_models):
+    """Spectra that are too faint for their own fit do not bias the joint fit."""
+    rng = np.random.default_rng(5)
+    specs = []
+    for i in range(6):
+        s = observed_shape(make_injected(apvisit, prepared_models, 4700.0, 2.3, -0.4, 10.0*i, 5, 70+i), rng)
+        s.bc = -10.0*i
+        specs.append(s)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        out, final, _, _ = rv.jointfit(specs)
+    assert out['teff'][0] == pytest.approx(4700, abs=100)
+    assert out['logg'][0] == pytest.approx(2.3, abs=0.3)
+    assert out['feh'][0] == pytest.approx(-0.4, abs=0.1)
+    np.testing.assert_allclose(final['vrel'], 10.0*np.arange(6), atol=2.5)
+
+
+def observed_shape(spec, rng):
+    """
+    Give a normalized spectrum the smooth continuum of an observed one.
+
+    Parameters
+    ----------
+    spec : Spec1D object
+        The normalized spectrum.  It is changed.
+    rng : numpy random generator
+        For the shape of the continuum.
+
+    Returns
+    -------
+    spec : Spec1D object
+        The spectrum, not normalized.
+    """
+    x = np.linspace(-1, 1, spec.npix)[:, None]
+    slope, curve = rng.uniform(-0.3, 0.3, (2, spec.norder))
+    cont = 1000*(1+slope*x+curve*x**2)
+    spec.flux = spec.flux*cont
+    spec.err = np.where(spec.err < 1e20, spec.err*cont, spec.err)
+    spec.cont = None
+    spec.normalized = False
+    return spec
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('teff,logg,vel', [(8800.0, 4.0, 40.0), (9500.0, 3.8, -60.0), (12000.0, 4.0, 10.0)])
+def test_broad_lines_of_hot_stars(apvisit, prepared_models, teff, logg, vel):
+    """The first continuum does not change the temperature and velocity of hot stars."""
+    s = make_injected(apvisit, prepared_models, teff, logg, 0.0, vel, 150, 21)
+    s = observed_shape(s, np.random.default_rng(3))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        out, model, specm = rv.fit_cannon(s)
+    assert out['teff'][0] == pytest.approx(teff, rel=0.04)
+    assert out['vrel'][0] == pytest.approx(vel, abs=float(4*out['vrelerr'][0]+0.3))
+    # The output spectrum is normalized
+    good = specm.err < 1e20
+    assert np.median((specm.flux/model.flux)[good]) == pytest.approx(1.0, abs=0.002)
+
+
+@pytest.mark.slow
+def test_joint_fit_of_hot_star(apvisit, prepared_models):
+    """Joint fit with a polynomial continuum.  One spectrum is below the S/N cut."""
+    rng = np.random.default_rng(8)
+    vrel, snr = [-40.0, 20.0, 55.0], [100, 100, 9]
+    specs = []
+    for i in range(3):
+        s = observed_shape(make_injected(apvisit, prepared_models, 9500.0, 4.0, 0.0, vrel[i], snr[i], 90+i), rng)
+        s.bc = -vrel[i]
+        specs.append(s)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        out, final, models, specm = rv.jointfit(specs)
+    assert out['teff'][0] == pytest.approx(9500, rel=0.04)
+    assert np.all(np.abs(final['vrel']-vrel) < 4*final['vrelerr']+0.3)
+    assert final['chisq'][0] == pytest.approx(1.0, abs=0.1)
+    assert all(s.contorder == rv.HOTCONT_ORDER for s in specm)
+
+
+@pytest.mark.slow
 def test_joint_cannon_fit_with_bad_spectrum(apvisit, prepared_models):
     """A spectrum without data does not stop the joint fit, and the velocity range is used."""
     vrel = [-40.0, 10.0, 30.0]
@@ -183,9 +262,12 @@ def test_multistart_cannon_leaves_a_wrong_hot_solution(apvisit, prepared_models)
         warnings.simplefilter('ignore')
         models = cannon.models.copy()
         models.prepare(s)
-        single = rv.fit_multistart_cannon(s, models, [hot])[0]
+        single = rv.fit_multistart_cannon(s, models, [hot], hotcont=False)[0]
+        again = rv.fit_multistart_cannon(s, models, [hot])[0]
         both = rv.fit_multistart_cannon(s, models, [hot, cool])[0]
     assert single['pars'][0][0] > 6000
+    # The fit with a polynomial continuum also starts at other temperatures
+    assert again['pars'][0][0] == pytest.approx(4600, abs=150)
     assert both['pars'][0][0] == pytest.approx(4600, abs=150)
     assert both['pars'][0][2] == pytest.approx(-2.0, abs=0.2)
     assert both['pars'][0][3] == pytest.approx(20.0, abs=1.0)

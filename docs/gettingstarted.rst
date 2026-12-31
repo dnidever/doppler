@@ -296,7 +296,15 @@ very wide peaks (more than about 1000 km/s) are too small.  To see the full func
 Hot stars
 =========
 
-Hot-star spectra have few metal lines, so [Fe/H] is poorly constrained and in the hot Cannon model it is degenerate with the RV.  Without a
+**Continuum.**  Hot stars have very broad hydrogen lines.  The first continuum, which is measured before the fit, follows part of these
+lines.  They become too weak, and the fitted Teff and RV are wrong.  So if the best solution is hotter than 6500 K, |Doppler| goes back to
+the original flux and fits the star again, starting at several temperatures.  Every model is multiplied by the 4th-order polynomial
+continuum (one for each order of the spectrum) that fits best.  If this fits much worse than the first solution, for example because the
+continuum is not smooth, the first solution is kept.  ``specm`` has the attribute ``contorder`` if the polynomial was used.  The settings are
+the constants ``HOTCONT_...`` in ``doppler/rv.py``.  With ``notweak=True`` this step is skipped.  Give |Doppler| spectra of hot stars that are not
+normalized, if you have them.
+
+**Metallicity.**  Hot-star spectra have few metal lines, so [Fe/H] is poorly constrained and in the hot Cannon model it is degenerate with the RV.  Without a
 constraint the least-squares fit sometimes drives [Fe/H] to -1.5 to -2.5 and the RV off by 10-20 km/s.  Therefore ``rv.fit_cannon()`` puts a
 Gaussian prior on [Fe/H] when the initial Teff of a fit is at or above a threshold.  Two keywords control this:
 
